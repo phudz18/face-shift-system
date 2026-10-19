@@ -1,0 +1,832 @@
+// ============================================================================
+// PRISMA SCHEMA - SAAS ATTENDANCE & FLEXIBLE SHIFTS (FACE-SHIFT-SYSTEM)
+// Engine: PostgreSQL 16+ with pgvector extension
+// Architecture: Multi-Tenant Modular Monolith
+// ============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgvector(map: "vector"), uuidOssp(map: "uuid-ossp")]
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum EmployeeStatus {
+  active
+  probation
+  suspended
+  terminated
+
+  @@map("employee_status")
+}
+
+enum PayBasis {
+  hourly
+  daily
+  shift
+  monthly
+
+  @@map("pay_basis")
+}
+
+enum BranchRole {
+  owner
+  manager
+  accountant
+  staff
+
+  @@map("branch_role")
+}
+
+enum VerificationResult {
+  matched
+  no_match
+  liveness_failed
+
+  @@map("verification_result")
+}
+
+enum AttendanceEventType {
+  check_in
+  check_out
+  break_start
+  break_end
+  manager_adjust
+
+  @@map("attendance_event_type")
+}
+
+enum AttendanceMethod {
+  face_id
+  qr_fallback
+  pin_fallback
+
+  @@map("attendance_method")
+}
+
+enum AttendanceSummaryStatus {
+  present
+  absent
+  late
+  leave
+  holiday
+  off
+
+  @@map("attendance_summary_status")
+}
+
+enum ShiftStatus {
+  draft
+  published
+  confirmed
+  completed
+  cancelled
+
+  @@map("shift_status")
+}
+
+enum LeaveCategory {
+  annual
+  sick
+  maternity
+  unpaid
+  other
+
+  @@map("leave_category")
+}
+
+enum LeaveStatus {
+  pending
+  approved
+  rejected
+  locked
+
+  @@map("leave_status")
+}
+
+enum PayrollStatus {
+  draft
+  pending_review
+  reviewed
+  locked
+
+  @@map("payroll_status")
+}
+
+enum PayrollItemType {
+  base_salary
+  allowance
+  overtime_pay
+  bonus
+  late_penalty
+  tip
+  commission
+
+  @@map("payroll_item_type")
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+
+  @@map("audit_action")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHÂN HỆ 1: CẤU TRÚC TỔ CHỨC (ORGANIZATION / MULTI-TENANT)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Tenant {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String   @db.VarChar(255)
+  code      String   @unique @db.VarChar(50)
+  status    String   @default("active") @db.VarChar(20)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  // Relations
+  settings               TenantSettings?
+  branches               Branch[]
+  departments            Department[]
+  holidays               Holiday[]
+  employees              Employee[]
+  users                  User[]
+  kiosks                 Kiosk[]
+  shiftTemplates         ShiftTemplate[]
+  shifts                 Shift[]
+  attendanceEvents       AttendanceEvent[]
+  dailySummaries         DailyAttendanceSummary[]
+  leaveRequests          LeaveRequest[]
+  payrollRecords         PayrollRecord[]
+  notifications          Notification[]
+  auditLogs              AuditLog[]
+  branchSupportRequests  BranchSupportRequest[]
+  attendancePeriodLocks  AttendancePeriodLock[]
+
+  @@map("tenants")
+}
+
+model TenantSettings {
+  id                     String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId               String   @unique @map("tenant_id") @db.Uuid
+  faceMatchThreshold     Decimal  @default(0.85) @map("face_match_threshold") @db.Decimal(3, 2)
+  maxFaceRetries         Int      @default(3) @map("max_face_retries")
+  autoClockoutHours      Int      @default(12) @map("auto_clockout_hours")
+  createdAt              DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("tenant_settings")
+}
+
+model Branch {
+  id                     String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId               String    @map("tenant_id") @db.Uuid
+  name                   String    @db.VarChar(255)
+  code                   String    @db.VarChar(50)
+  address                String?   @db.VarChar(500)
+  timezone               String    @default("Asia/Ho_Chi_Minh") @db.VarChar(50)
+  currency               String    @default("VND") @db.VarChar(10)
+  weeklyOffDays          Json?     @default("[0, 6]") @map("weekly_off_days")
+  coordinates            Json?     @db.JsonB
+  availabilityCutoffDay  Int       @default(6) @map("availability_cutoff_day")
+  availabilityCutoffTime String    @default("18:00") @map("availability_cutoff_time") @db.VarChar(5)
+  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  deletedAt              DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  // Relations
+  tenant                 Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  departments            Department[]
+  holidays               Holiday[]
+  employees              Employee[]
+  kiosks                 Kiosk[]
+  userRoles              UserBranchRole[]
+  shiftTemplates         ShiftTemplate[]
+  shifts                 Shift[]                @relation("BranchShifts")
+  homeShifts             Shift[]                @relation("HomeBranchShifts")
+  attendanceEvents       AttendanceEvent[]
+  dailySummaries         DailyAttendanceSummary[]
+  leaveRequests          LeaveRequest[]
+  payrollRecords         PayrollRecord[]
+  attendancePeriodLocks  AttendancePeriodLock[]
+  requestedSupport       BranchSupportRequest[] @relation("RequestingBranch")
+  providedSupport        BranchSupportRequest[] @relation("ProvidingBranch")
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@map("branches")
+}
+
+model Department {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  branchId  String   @map("branch_id") @db.Uuid
+  name      String   @db.VarChar(255)
+  code      String   @db.VarChar(50)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch    Branch     @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  employees Employee[]
+
+  @@unique([branchId, code])
+  @@index([tenantId, branchId])
+  @@map("departments")
+}
+
+model Holiday {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?  @map("tenant_id") @db.Uuid
+  branchId       String?  @map("branch_id") @db.Uuid
+  name           String   @db.VarChar(255)
+  startDate      DateTime @map("start_date") @db.Date
+  endDate        DateTime @map("end_date") @db.Date
+  isPaid         Boolean  @default(true) @map("is_paid")
+  multiplierRate Decimal  @default(1.00) @map("multiplier_rate") @db.Decimal(5, 2)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, branchId, startDate])
+  @@map("holidays")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHÂN HỆ 2: NHÂN SỰ & PHÂN QUYỀN (EMPLOYEES, USERS & RBAC)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Employee {
+  id                   String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId             String         @map("tenant_id") @db.Uuid
+  branchId             String         @map("branch_id") @db.Uuid
+  departmentId         String?        @map("department_id") @db.Uuid
+  employeeCode         String         @map("employee_code") @db.VarChar(50)
+  status               EmployeeStatus @default(probation)
+  fullName             String         @map("full_name") @db.VarChar(255)
+  gender               String?        @db.VarChar(10)
+  dob                  DateTime?      @db.Date
+  phone                String?        @db.VarChar(20)
+  employmentStartDate  DateTime       @map("employment_start_date") @db.Date
+  terminationDate      DateTime?      @map("termination_date") @db.Date
+  createdAt            DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt            DateTime?      @map("deleted_at") @db.Timestamptz(6)
+
+  // Relations
+  tenant               Tenant                        @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch               Branch                        @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  department           Department?                   @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  user                 User?
+  compensationHistory  EmployeeCompensationHistory[]
+  biometricConsent     BiometricConsent?
+  faceSamples          FaceEmbeddingSample[]
+  shifts               Shift[]
+  availabilities       EmployeeAvailability[]
+  attendanceEvents     AttendanceEvent[]
+  dailySummaries       DailyAttendanceSummary[]
+  leaveRequests        LeaveRequest[]
+  leaveBalances        EmployeeLeaveBalance[]
+  payrollRecords       PayrollRecord[]
+  swapRequestsInitiated ShiftSwapRequest[]           @relation("RequestorSwaps")
+  swapRequestsReceived  ShiftSwapRequest[]           @relation("TargetSwaps")
+
+  @@unique([tenantId, employeeCode])
+  @@index([tenantId, branchId])
+  @@map("employees")
+}
+
+model EmployeeCompensationHistory {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String    @map("tenant_id") @db.Uuid
+  branchId      String    @map("branch_id") @db.Uuid
+  employeeId    String    @map("employee_id") @db.Uuid
+  contractType  String    @map("contract_type") @db.VarChar(50) // full_time, part_time, intern
+  payBasis      PayBasis  @map("pay_basis")
+  rate          Decimal   @db.Decimal(15, 2)
+  effectiveFrom DateTime  @map("effective_from") @db.Date
+  effectiveTo   DateTime? @map("effective_to") @db.Date
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  @@index([employeeId, effectiveFrom])
+  @@map("employee_compensation_history")
+}
+
+model User {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId     String    @map("tenant_id") @db.Uuid
+  employeeId   String?   @unique @map("employee_id") @db.Uuid
+  email         String    @unique @db.VarChar(255)
+  googleSubject String?   @unique @map("google_subject") @db.VarChar(255) // Mã Google OIDC sub
+  phone         String?   @db.VarChar(50)
+  passwordHash  String?   @map("password_hash") @db.VarChar(255) // Nullable nếu tài khoản đăng ký/đăng nhập bằng Google
+  authVersion   Int       @default(1) @map("auth_version") // Tăng số này để thu hồi Token ngay lập tức
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  tenant       Tenant           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  employee     Employee?        @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  branchRoles  UserBranchRole[]
+  notifications Notification[]
+  auditLogs    AuditLog[]
+
+  @@index([tenantId])
+  @@map("users")
+}
+
+model UserBranchRole {
+  id        String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String     @map("user_id") @db.Uuid
+  branchId  String?    @map("branch_id") @db.Uuid // NULL = Quyền cấp toàn công ty (Owner)
+  role      BranchRole
+  createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch Branch? @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, branchId, role])
+  @@map("user_branch_roles")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHÂN HỆ 3: SINH TRẮC HỌC & THIẾT BỊ KIOSK (PGVECTOR)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model BiometricConsent {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId    String    @map("tenant_id") @db.Uuid
+  employeeId  String    @unique @map("employee_id") @db.Uuid
+  consentedAt DateTime  @default(now()) @map("consented_at") @db.Timestamptz(6)
+  revokedAt   DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@map("biometric_consents")
+}
+
+model BiometricDeletionLog {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId    String   @map("tenant_id") @db.Uuid
+  employeeId  String   @map("employee_id") @db.Uuid
+  deletedAt   DateTime @default(now()) @map("deleted_at") @db.Timestamptz(6)
+  reason      String   @db.VarChar(255)
+  performedBy String?  @map("performed_by") @db.Uuid
+
+  @@index([tenantId])
+  @@map("biometric_deletion_logs")
+}
+
+model FaceEmbeddingSample {
+  id           String                       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId     String                       @map("tenant_id") @db.Uuid
+  employeeId   String                       @map("employee_id") @db.Uuid
+  descriptor   Unsupported("vector(512)")   // pgvector 512 dimensions
+  modelVersion String                       @default("mobilefacenet_v1") @map("model_version") @db.VarChar(50)
+  angleLabel   String                       @map("angle_label") @db.VarChar(20) // front, left_45, right_45
+  createdAt    DateTime                     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@map("face_embedding_samples")
+}
+
+model Kiosk {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  branchId   String    @map("branch_id") @db.Uuid
+  deviceName String    @map("device_name") @db.VarChar(255)
+  deviceCode String    @map("device_code") @db.VarChar(50)
+  apiKeyHash String    @map("api_key_hash") @db.VarChar(255)
+  status     String    @default("active") @db.VarChar(20)
+  lastSeenAt DateTime? @map("last_seen_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  deletedAt  DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  tenant           Tenant                @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch           Branch                @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  verificationLogs FaceVerificationLog[]
+
+  @@unique([tenantId, deviceCode])
+  @@map("kiosks")
+}
+
+model KioskPairingToken {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  branchId   String    @map("branch_id") @db.Uuid
+  tokenCode  String    @map("token_code") @db.VarChar(10)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  usedAt     DateTime? @map("used_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([tokenCode, expiresAt])
+  @@map("kiosk_pairing_tokens")
+}
+
+model FaceVerificationLog {
+  id              String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String             @map("tenant_id") @db.Uuid
+  branchId        String             @map("branch_id") @db.Uuid
+  kioskId         String             @map("kiosk_id") @db.Uuid
+  employeeId      String?            @map("employee_id") @db.Uuid
+  result          VerificationResult
+  confidenceScore Decimal            @map("confidence_score") @db.Decimal(5, 4)
+  idempotencyKey  String             @unique @map("idempotency_key") @db.VarChar(255)
+  occurredAt      DateTime           @map("occurred_at") @db.Timestamptz(6)
+  recordedAt      DateTime           @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  kiosk           Kiosk              @relation(fields: [kioskId], references: [id], onDelete: Restrict)
+  attendanceEvent AttendanceEvent?
+
+  @@index([tenantId, occurredAt])
+  @@map("face_verification_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHÂN HỆ 4: KHUNG CA & XOAY CA LINH HOẠT (SHIFTS & ROTATION)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model ShiftTemplate {
+  id                     String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId               String    @map("tenant_id") @db.Uuid
+  branchId               String    @map("branch_id") @db.Uuid
+  name                   String    @db.VarChar(255)
+  code                   String    @db.VarChar(50)
+  startTime              DateTime  @map("start_time") @db.Time(6)
+  endTime                DateTime  @map("end_time") @db.Time(6)
+  isOvernight            Boolean   @default(false) @map("is_overnight")
+  breakDurationMinutes   Int       @default(0) @map("break_duration_minutes")
+  allowLateMinutes       Int       @default(0) @map("allow_late_minutes")
+  allowEarlyLeaveMinutes Int       @default(0) @map("allow_early_leave_minutes")
+  minEmployees           Int       @default(1) @map("min_employees")
+  maxEmployees           Int?      @map("max_employees")
+  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  deletedAt              DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  tenant   Tenant  @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch   Branch  @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  shifts   Shift[]
+
+  @@unique([branchId, code])
+  @@index([tenantId])
+  @@map("shift_templates")
+}
+
+model EmployeeAvailability {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId    String   @map("tenant_id") @db.Uuid
+  branchId    String   @map("branch_id") @db.Uuid
+  employeeId  String   @map("employee_id") @db.Uuid
+  date        DateTime @db.Date
+  startTime   DateTime @map("start_time") @db.Time(6)
+  endTime     DateTime @map("end_time") @db.Time(6)
+  isAvailable Boolean  @default(true) @map("is_available")
+  note        String?  @db.VarChar(255)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, date])
+  @@index([branchId, date])
+  @@map("employee_availabilities")
+}
+
+model Shift {
+  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String      @map("tenant_id") @db.Uuid
+  branchId        String      @map("branch_id") @db.Uuid
+  homeBranchId    String      @map("home_branch_id") @db.Uuid
+  employeeId      String      @map("employee_id") @db.Uuid
+  shiftTemplateId String?     @map("shift_template_id") @db.Uuid
+  startTime       DateTime    @map("start_time") @db.Timestamptz(6)
+  endTime         DateTime    @map("end_time") @db.Timestamptz(6)
+  status          ShiftStatus @default(draft)
+  confirmedBy     String?     @map("confirmed_by") @db.Uuid
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant          Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch          Branch                  @relation("BranchShifts", fields: [branchId], references: [id], onDelete: Restrict)
+  homeBranch      Branch                  @relation("HomeBranchShifts", fields: [homeBranchId], references: [id], onDelete: Restrict)
+  employee        Employee                @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  shiftTemplate   ShiftTemplate?          @relation(fields: [shiftTemplateId], references: [id], onDelete: SetNull)
+  attendanceEvents AttendanceEvent[]
+  dailySummaries  DailyAttendanceSummary[]
+  requestedSwaps  ShiftSwapRequest[]      @relation("RequestorShift")
+  targetSwaps     ShiftSwapRequest[]      @relation("TargetShift")
+
+  @@index([employeeId, startTime, endTime])
+  @@index([branchId, startTime])
+  @@map("shifts")
+}
+
+model ShiftSwapRequest {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId         String    @map("tenant_id") @db.Uuid
+  branchId         String    @map("branch_id") @db.Uuid
+  requestorId      String    @map("requestor_id") @db.Uuid
+  requestorShiftId String    @map("requestor_shift_id") @db.Uuid
+  targetEmployeeId String    @map("target_employee_id") @db.Uuid
+  targetShiftId    String?   @map("target_shift_id") @db.Uuid
+  reason           String    @db.VarChar(500)
+  status           String    @default("pending") @db.VarChar(20) // pending, peer_approved, approved, rejected, cancelled
+  approvedBy       String?   @map("approved_by") @db.Uuid
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  resolvedAt       DateTime? @map("resolved_at") @db.Timestamptz(6)
+
+  requestor        Employee  @relation("RequestorSwaps", fields: [requestorId], references: [id], onDelete: Restrict)
+  requestorShift   Shift     @relation("RequestorShift", fields: [requestorShiftId], references: [id], onDelete: Restrict)
+  targetEmployee   Employee  @relation("TargetSwaps", fields: [targetEmployeeId], references: [id], onDelete: Restrict)
+  targetShift      Shift?    @relation("TargetShift", fields: [targetShiftId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, branchId])
+  @@map("shift_swap_requests")
+}
+
+model BranchSupportRequest {
+  id                   String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId             String    @map("tenant_id") @db.Uuid
+  requestingBranchId   String    @map("requesting_branch_id") @db.Uuid
+  providingBranchId    String    @map("providing_branch_id") @db.Uuid
+  shiftTemplateId      String    @map("shift_template_id") @db.Uuid
+  workDate             DateTime  @map("work_date") @db.Date
+  quantity             Int       @default(1)
+  reason               String?   @db.VarChar(500)
+  status               String    @default("pending") @db.VarChar(20) // pending, fulfilled, rejected
+  assignedEmployeeId   String?   @map("assigned_employee_id") @db.Uuid
+  createdBy            String    @map("created_by") @db.Uuid
+  resolvedBy           String?   @map("resolved_by") @db.Uuid
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  resolvedAt           DateTime? @map("resolved_at") @db.Timestamptz(6)
+
+  tenant               Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  requestingBranch     Branch    @relation("RequestingBranch", fields: [requestingBranchId], references: [id], onDelete: Restrict)
+  providingBranch      Branch    @relation("ProvidingBranch", fields: [providingBranchId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, workDate])
+  @@map("branch_support_requests")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHÂN HỆ 5: CHẤM CÔNG (ATTENDANCE ENGINE)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AttendanceEvent {
+  id                  String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId            String              @map("tenant_id") @db.Uuid
+  branchId            String              @map("branch_id") @db.Uuid
+  employeeId          String              @map("employee_id") @db.Uuid
+  shiftId             String?             @map("shift_id") @db.Uuid
+  verificationLogId   String?             @unique @map("verification_log_id") @db.Uuid
+  eventType           AttendanceEventType @map("event_type")
+  method              AttendanceMethod
+  location            Json?               @db.JsonB
+  evidenceImageUrl    String?             @map("evidence_image_url") @db.VarChar(500)
+  payload             Json?               @db.JsonB
+  idempotencyKey      String              @unique @map("idempotency_key") @db.VarChar(255)
+  occurredAt          DateTime            @map("occurred_at") @db.Timestamptz(6)
+  recordedAt          DateTime            @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch              Branch               @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  employee            Employee             @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  shift               Shift?               @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  verificationLog     FaceVerificationLog? @relation(fields: [verificationLogId], references: [id], onDelete: SetNull)
+
+  @@index([branchId, occurredAt])
+  @@index([employeeId, occurredAt])
+  @@map("attendance_events")
+}
+
+model AttendanceFallbackCode {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  branchId   String    @map("branch_id") @db.Uuid
+  employeeId String    @map("employee_id") @db.Uuid
+  code       String    @db.VarChar(20)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  usedAt     DateTime? @map("used_at") @db.Timestamptz(6)
+
+  @@index([employeeId, code])
+  @@map("attendance_fallback_codes")
+}
+
+model DailyAttendanceSummary {
+  id                String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId          String                  @map("tenant_id") @db.Uuid
+  branchId          String                  @map("branch_id") @db.Uuid
+  employeeId        String                  @map("employee_id") @db.Uuid
+  shiftId           String?                 @map("shift_id") @db.Uuid
+  date              DateTime                @db.Date
+  firstCheckIn      DateTime?               @map("first_check_in") @db.Timestamptz(6)
+  lastCheckOut      DateTime?               @map("last_check_out") @db.Timestamptz(6)
+  actualWorkHours   Decimal                 @default(0.00) @map("actual_work_hours") @db.Decimal(5, 2)
+  lateMinutes       Int                     @default(0) @map("late_minutes")
+  earlyLeaveMinutes Int                     @default(0) @map("early_leave_minutes")
+  overtimeHours     Decimal                 @default(0.00) @map("overtime_hours") @db.Decimal(5, 2)
+  status            AttendanceSummaryStatus @default(absent)
+  rebuiltAt         DateTime                @default(now()) @map("rebuilt_at") @db.Timestamptz(6)
+
+  tenant            Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch            Branch                  @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  employee          Employee                @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  shift             Shift?                  @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  adjustments       AttendanceAdjustment[]
+
+  @@unique([employeeId, date, shiftId])
+  @@index([tenantId, branchId, date])
+  @@map("daily_attendance_summaries")
+}
+
+model AttendanceAdjustment {
+  id             String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String                 @map("tenant_id") @db.Uuid
+  summaryId      String                 @map("summary_id") @db.Uuid
+  adjustedBy     String                 @map("adjusted_by") @db.Uuid
+  reason         String                 @db.VarChar(500)
+  beforeSnapshot Json                   @map("before_snapshot") @db.JsonB
+  afterSnapshot  Json                   @map("after_snapshot") @db.JsonB
+  createdAt      DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  summary        DailyAttendanceSummary @relation(fields: [summaryId], references: [id], onDelete: Cascade)
+
+  @@index([summaryId])
+  @@map("attendance_adjustments")
+}
+
+model AttendancePeriodLock {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  branchId  String   @map("branch_id") @db.Uuid
+  period    String   @db.VarChar(10) // Format: "YYYY-MM"
+  lockedAt  DateTime @default(now()) @map("locked_at") @db.Timestamptz(6)
+  lockedBy  String   @map("locked_by") @db.Uuid
+  note      String?  @db.VarChar(255)
+
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch    Branch   @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@unique([branchId, period])
+  @@map("attendance_period_locks")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHÂN HỆ 6: NGHỈ PHÉP (LEAVE MANAGEMENT)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model LeaveRequest {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId     String        @map("tenant_id") @db.Uuid
+  branchId     String        @map("branch_id") @db.Uuid
+  employeeId   String        @map("employee_id") @db.Uuid
+  category     LeaveCategory
+  startDate    DateTime      @map("start_date") @db.Date
+  endDate      DateTime      @map("end_date") @db.Date
+  durationDays Decimal       @map("duration_days") @db.Decimal(4, 1)
+  status       LeaveStatus   @default(pending)
+  reason       String        @db.VarChar(500)
+  approvedBy   String?       @map("approved_by") @db.Uuid
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch       Branch        @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  employee     Employee      @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, branchId])
+  @@map("leave_requests")
+}
+
+model EmployeeLeaveBalance {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String   @map("tenant_id") @db.Uuid
+  branchId      String   @map("branch_id") @db.Uuid
+  employeeId    String   @map("employee_id") @db.Uuid
+  year          Int
+  totalAccrued  Decimal  @map("total_accrued") @db.Decimal(5, 1)
+  usedDays      Decimal  @default(0.0) @map("used_days") @db.Decimal(5, 1)
+  pendingDays   Decimal  @default(0.0) @map("pending_days") @db.Decimal(5, 1)
+  remainingDays Decimal  @default(0.0) @map("remaining_days") @db.Decimal(5, 1)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  employee      Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, year])
+  @@map("employee_leave_balances")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHÂN HỆ 7: LƯƠNG (PAYROLL)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model PayrollPolicy {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String    @map("tenant_id") @db.Uuid
+  type          String    @db.VarChar(100)
+  rate          Decimal   @db.Decimal(15, 4)
+  effectiveFrom DateTime  @map("effective_from") @db.Date
+  effectiveTo   DateTime? @map("effective_to") @db.Date
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([tenantId, effectiveFrom])
+  @@map("payroll_policies")
+}
+
+model PayrollRecord {
+  id                    String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId              String            @map("tenant_id") @db.Uuid
+  branchId              String            @map("branch_id") @db.Uuid
+  employeeId            String            @map("employee_id") @db.Uuid
+  period                String            @db.VarChar(10) // "YYYY-MM"
+  status                PayrollStatus     @default(draft)
+  grossAmount           Decimal           @default(0.00) @map("gross_amount") @db.Decimal(15, 2)
+  socialInsuranceAmount Decimal           @default(0.00) @map("social_insurance_amount") @db.Decimal(15, 2)
+  taxAmount             Decimal           @default(0.00) @map("tax_amount") @db.Decimal(15, 2)
+  totalDeductions       Decimal           @default(0.00) @map("total_deductions") @db.Decimal(15, 2)
+  netAmount             Decimal           @default(0.00) @map("net_amount") @db.Decimal(15, 2)
+  currency              String            @default("VND") @db.VarChar(10)
+  createdBy             String            @map("created_by") @db.Uuid
+  reviewedBy            String?           @map("reviewed_by") @db.Uuid
+  lockedBy              String?           @map("locked_by") @db.Uuid
+  createdAt             DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant                Tenant            @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  branch                Branch            @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  employee              Employee          @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  lineItems             PayrollLineItem[]
+
+  @@unique([employeeId, period, branchId])
+  @@index([branchId, period])
+  @@map("payroll_records")
+}
+
+model PayrollLineItem {
+  id              String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String          @map("tenant_id") @db.Uuid
+  branchId        String          @map("branch_id") @db.Uuid
+  payrollRecordId String          @map("payroll_record_id") @db.Uuid
+  itemType        PayrollItemType @map("item_type")
+  amount          Decimal         @db.Decimal(15, 2)
+  note            String?         @db.VarChar(500)
+
+  payrollRecord   PayrollRecord   @relation(fields: [payrollRecordId], references: [id], onDelete: Cascade)
+
+  @@index([payrollRecordId])
+  @@map("payroll_line_items")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHÂN HỆ 8: HỆ THỐNG & KIỂM TOÁN (SYSTEM & AUDIT)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Notification {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String    @map("tenant_id") @db.Uuid
+  userId          String    @map("user_id") @db.Uuid
+  type            String    @db.VarChar(50)
+  title           String    @db.VarChar(255)
+  body            String    @db.VarChar(1000)
+  relatedEntityId String?   @map("related_entity_id") @db.Uuid
+  readAt          DateTime? @map("read_at") @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant          Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+model AuditLog {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId    String      @map("tenant_id") @db.Uuid
+  actorId     String      @map("actor_id") @db.Uuid
+  action      AuditAction
+  targetTable String      @map("target_table") @db.VarChar(100)
+  targetId    String      @map("target_id") @db.Uuid
+  oldValues   Json?       @map("old_values") @db.JsonB
+  newValues   Json?       @map("new_values") @db.JsonB
+  ipAddress   String?     @map("ip_address") @db.VarChar(64)
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  actor       User        @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, targetTable, targetId])
+  @@map("audit_logs")
+}

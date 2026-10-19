@@ -1,0 +1,30 @@
+version: '3.8'
+
+services:
+  # 1. PostgreSQL 16 tích hợp sẵn extension pgvector
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: face_shift_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+      POSTGRES_DB: face_shift_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  # 2. Redis 7 cho Hàng đợi BullMQ và Caching
+  redis:
+    image: redis:7-alpine
+    container_name: face_shift_redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+
+volumes:
+  pgdata:
+  redisdata:
