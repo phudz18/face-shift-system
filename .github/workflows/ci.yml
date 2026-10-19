@@ -22,6 +22,9 @@ jobs:
     name: Backend CI (Node.js & Prisma)
     runs-on: ubuntu-latest
 
+    env:
+      DATABASE_URL: "postgresql://postgres:postgrespassword@localhost:5432/face_shift_db_test?schema=public"
+
     # Khởi chạy Service Containers (Postgres pgvector & Redis) cho môi trường test
     services:
       postgres:

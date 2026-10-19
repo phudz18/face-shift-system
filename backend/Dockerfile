@@ -10,6 +10,8 @@ WORKDIR /app
 # Cài đặt công cụ build cần thiết cho bcrypt native
 RUN apk add --no-cache python3 make g++
 
+ENV DATABASE_URL="postgresql://postgres:postgrespassword@localhost:5432/face_shift_db?schema=public"
+
 COPY package*.json ./
 COPY prisma ./prisma/
 
