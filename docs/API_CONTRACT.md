@@ -88,7 +88,7 @@
    - Payload chứa: `userId`, `tenantId`, `branchRoles` (Mảng các role ở từng chi nhánh).
 2. **Refresh Token Rotation:**
    - Thời hạn: **7 ngày**.
-   - Lưu trữ băm trong DB (`auth_sessions`).
+   - Lưu trữ băm (SHA-256) trong Redis theo từng phiên đăng nhập; thu hồi tức thì qua `users.auth_version`.
    - Mỗi lần gọi `POST /api/v1/auth/refresh-token`, cả Access Token và Refresh Token **đều được cấp mới đồng thời**.
    - Nếu phát hiện Refresh Token cũ bị tái sử dụng (Token Reuse Attack) ➔ Thu hồi toàn bộ phiên đăng nhập của User trên mọi thiết bị.
 
@@ -151,12 +151,20 @@
 
 ### Phân hệ Xác thực & Quản trị
 - `POST /api/v1/auth/login`: Đăng nhập (Email + Password)
+- `POST /api/v1/auth/google`: Đăng nhập bằng Google ID Token (chỉ cho tài khoản đã được cấp sẵn)
 - `POST /api/v1/auth/refresh-token`: Cấp mới bộ đôi Token
 - `POST /api/v1/auth/logout`: Đăng xuất thu hồi session hiện tại
 
 ### Phân hệ Tổ chức & Nhân sự
 - `GET /api/v1/tenants/settings`: Lấy cấu hình ngưỡng nhận diện và cutoff time
+- `PATCH /api/v1/tenants/settings`: Cập nhật cấu hình ngưỡng nhận diện (chỉ owner)
 - `GET /api/v1/branches`: Lấy danh sách chi nhánh
+- `POST /api/v1/branches`: Tạo chi nhánh (chỉ owner)
+- `GET /api/v1/branches/:branchId`: Chi tiết chi nhánh kèm phòng ban
+- `PATCH /api/v1/branches/:branchId`: Cập nhật chi nhánh và giờ chốt lịch rảnh
+- `DELETE /api/v1/branches/:branchId`: Đóng cửa chi nhánh (xóa mềm, chỉ owner)
+- `GET /api/v1/branches/:branchId/departments`: Danh sách phòng ban của chi nhánh
+- `POST /api/v1/branches/:branchId/departments`: Tạo phòng ban
 - `GET /api/v1/employees`: Danh sách nhân viên (phân trang, lọc theo phòng ban)
 - `POST /api/v1/employees`: Thêm hồ sơ nhân viên mới
 
