@@ -58,7 +58,11 @@ export class EnvironmentVariables {
   @IsString()
   JWT_REFRESH_EXPIRATION: string = '7d';
 
-  // Redis
+  // Redis (hỗ trợ cả REDIS_URL cho Cloud lẫn REDIS_HOST/PORT cho Docker local)
+  @IsOptional()
+  @IsString()
+  REDIS_URL?: string;
+
   @IsOptional()
   @IsString()
   REDIS_HOST: string = 'localhost';
@@ -72,7 +76,15 @@ export class EnvironmentVariables {
 
   @IsOptional()
   @IsString()
+  REDIS_USERNAME: string = '';
+
+  @IsOptional()
+  @IsString()
   REDIS_PASSWORD: string = '';
+
+  @IsOptional()
+  @IsString()
+  REDIS_TLS: string = 'false';
 
   // Cloudflare R2
   @IsOptional()

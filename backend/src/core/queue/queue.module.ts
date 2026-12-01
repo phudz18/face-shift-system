@@ -1,7 +1,10 @@
 import { BullModule } from '@nestjs/bullmq';
 import { Global, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { RedisConfig } from '../../config/redis.config.js';
+import {
+  buildRedisConnectionOptions,
+  type RedisConfig,
+} from '../../config/redis.config.js';
 import { QUEUE_NAMES } from './queue.constant.js';
 
 @Global()
@@ -13,9 +16,9 @@ import { QUEUE_NAMES } from './queue.constant.js';
         const redisConfig = configService.get<RedisConfig>('redis');
         return {
           connection: {
-            host: redisConfig?.host ?? 'localhost',
-            port: redisConfig?.port ?? 6379,
-            password: redisConfig?.password || undefined,
+            ...buildRedisConnectionOptions(redisConfig),
+            maxRetriesPerRequest: null,
+            enableReadyCheck: false,
           },
           defaultJobOptions: {
             attempts: 3,

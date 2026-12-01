@@ -21,6 +21,7 @@ import { QueueModule } from './core/queue/queue.module.js';
 import { RedisModule } from './core/redis/redis.module.js';
 import { StorageModule } from './core/storage/storage.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
+import { EmployeeModule } from './modules/employee/employee.module.js';
 import { TenantModule } from './modules/tenant/tenant.module.js';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
@@ -54,6 +55,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     StorageModule,
     AuthModule,
     TenantModule,
+    EmployeeModule,
   ],
   controllers: [AppController],
   providers: [

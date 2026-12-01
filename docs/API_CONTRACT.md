@@ -167,6 +167,15 @@
 - `POST /api/v1/branches/:branchId/departments`: Tạo phòng ban
 - `GET /api/v1/employees`: Danh sách nhân viên (phân trang, lọc theo phòng ban)
 - `POST /api/v1/employees`: Thêm hồ sơ nhân viên mới
+- `GET /api/v1/employees/:employeeId`: Chi tiết hồ sơ nhân viên
+- `PATCH /api/v1/employees/:employeeId`: Cập nhật thông tin cá nhân & phòng ban
+- `PATCH /api/v1/employees/:employeeId/status`: Thay đổi trạng thái nhân sự (active / suspended / terminated)
+- `GET /api/v1/employees/:employeeId/compensations`: Xem lịch sử lương & hợp đồng
+- `POST /api/v1/employees/:employeeId/compensations`: Thêm mức lương / hợp đồng mới
+- `POST /api/v1/employees/:employeeId/account`: Cấp tài khoản đăng nhập cho nhân sự
+- `PATCH /api/v1/employees/:employeeId/account`: Cập nhật vai trò chi nhánh / đặt lại mật khẩu
+- `PATCH /api/v1/employees/:employeeId/transfer`: Điều chuyển chi nhánh (chỉ owner)
+- `DELETE /api/v1/employees/:employeeId`: Lưu trữ / xóa mềm hồ sơ đã nghỉ việc (chỉ owner)
 
 ### Phân hệ Phân Ca & Xoay Ca
 - `GET /api/v1/shifts/templates`: Danh sách các khung ca
