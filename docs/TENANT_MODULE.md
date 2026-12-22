@@ -1,6 +1,6 @@
 ﻿# ĐẶC TẢ PHÂN HỆ 2: TỔ CHỨC, CHI NHÁNH & PHÒNG BAN (TENANT & BRANCH MODULE SPECIFICATION)
 # DỰ ÁN: SAAS CHẤM CÔNG NHẬN DIỆN KHUÔN MẶT & XOAY CA LINH HOẠT
-# PHẠM VI: `backend/src/modules/tenant/` ⟷ WEB ADMIN (REACTJS) ⟷ MOBILE (FLUTTER)
+# PHẠM VI: `backend/src/modules/tenant/` ⟷ WEB ADMIN & WEB PORTAL (REACTJS)
 
 > [!IMPORTANT]
 > Tài liệu này đặc tả toàn bộ quy tắc nghiệp vụ, phân quyền, ràng buộc dữ liệu và các luồng xử lý của **Phân hệ 2 (`tenant/`)**, được xây dựng dựa trên `API_CONTRACT.md`, `BUSINESS_RULES.md` (Mục 1, 2.3), `TECH_RULES.md` (Mục 2, 3, 4, 5) và đối chiếu trực tiếp với `backend/prisma/schema.prisma` (các model `Tenant`, `TenantSettings`, `Branch`, `Department`).
@@ -18,8 +18,9 @@
 | **T5** | Tạo Chi nhánh mới | `POST /api/v1/branches` | `BranchController` | `owner` |
 | **T6** | Cập nhật thông tin & Giờ chốt lịch Chi nhánh | `PATCH /api/v1/branches/:branchId` | `BranchController` | `owner`, `manager` (đúng chi nhánh) |
 | **T7** | Đóng cửa / Xóa mềm Chi nhánh (Soft Delete) | `DELETE /api/v1/branches/:branchId` | `BranchController` | `owner` |
-| **T8** | Quản lý Phòng ban trực thuộc Chi nhánh | `GET` & `POST /api/v1/branches/:branchId/departments` | `BranchController` | Xem: Mọi role; Tạo: `owner`, `manager` |
-| **T9** | Cung cấp dữ liệu Tổ chức cho Phân hệ khác | *(Hàm nội bộ trong `TenantService`)* | `TenantService` (Exported) | Nội bộ Backend |
+| **T8** | Quản lý Phòng ban trực thuộc Chi nhánh | `GET`, `POST`, `PATCH`, `DELETE /api/v1/branches/:branchId/departments...` | `BranchController` | Xem: Mọi role; Tạo/Sửa/Xóa: `owner`, `manager` |
+| **T9** | Cung cấp dữ liệu Tổ chức & Hook Bảo vệ Ranh giới cho Phân hệ khác | *(Hàm nội bộ trong `TenantService`)* | `TenantService` (Exported) | Nội bộ Backend |
+| **T10** | Quản lý Lịch Nghỉ lễ & Hệ số Lương Ngày lễ (`Holiday`) | `GET`, `POST`, `PATCH`, `DELETE /api/v1/tenants/holidays...` | `TenantController` | Xem: Mọi role; Tạo/Sửa/Xóa: `owner` |
 
 ---
 
@@ -282,6 +283,25 @@ Theo mô hình phân cấp `Tenant ➔ Branch ➔ Department` (`schema.prisma` d
 - **Các bước xử lý:**
   1. Kiểm tra `Branch` thuộc `currentTenantId` và `deletedAt === null`.
   2. Trả về danh sách `Department` của chi nhánh đó, sắp xếp theo `createdAt ASC`.
+
+#### 8.3. Cập nhật & Xóa Phòng ban
+- **`PATCH /api/v1/branches/:branchId/departments/:departmentId`** (`@Roles(BranchRole.owner, BranchRole.manager)`):
+  - Cho phép đổi `name` và/hoặc `code` (kiểm tra không trùng mã trong cùng `branchId` ➔ `409 ERR_CONFLICT`), ghi vết kiểm toán `UPDATE` trên `departments`.
+- **`DELETE /api/v1/branches/:branchId/departments/:departmentId`** (`@Roles(BranchRole.owner, BranchRole.manager)`):
+  - Kiểm tra qua Guard Hook của `EmployeeService` (không gọi trực tiếp `prisma.employee`): nếu phòng ban vẫn đang có nhân sự chưa xóa mềm trực thuộc ➔ chặn `400 ERR_VALIDATION`.
+  - Xóa bản ghi `Department` và ghi vết kiểm toán `DELETE` trên `departments`.
+
+---
+
+### LUỒNG T10 — QUẢN LÝ LỊCH NGHỈ LỄ & HỆ SỐ LƯƠNG NGÀY LỄ (`Holiday`)
+
+- **`GET /api/v1/tenants/holidays`** (Mọi tài khoản đã đăng nhập):
+  - Lọc tùy chọn theo `year` (`2000..2100`) và `branchId` (trả về ngày lễ toàn công ty `branchId = null` cộng với ngày lễ riêng của chi nhánh nếu truyền `branchId`).
+- **`POST /api/v1/tenants/holidays`** (`@Roles(BranchRole.owner)`):
+  - Tạo ngày nghỉ lễ mới (`name`, `startDate`, `endDate` định dạng `YYYY-MM-DD`, `branchId?`, `isPaid = true`, `multiplierRate = 3.00` — mặc định 300% theo Bộ luật Lao động).
+  - Ràng buộc `endDate >= startDate`; nếu truyền `branchId` phải là chi nhánh đang hoạt động thuộc Tenant; chặn tạo lùi vào kỳ lương đã chốt khóa `locked`. Ghi kiểm toán `CREATE` trên `holidays`.
+- **`PATCH /api/v1/tenants/holidays/:holidayId`** & **`DELETE /api/v1/tenants/holidays/:holidayId`** (`@Roles(BranchRole.owner)`):
+  - Chỉ cho phép sửa/xóa ngày lễ thuộc `tenantId` hiện tại (chặn sửa ngày lễ hệ thống `tenantId = null` hoặc ngày lễ nằm trong kỳ lương đã khóa `locked`). Ghi kiểm toán `UPDATE` / `DELETE` trên `holidays`.
 
 ---
 

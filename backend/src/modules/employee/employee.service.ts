@@ -1,5 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, type OnModuleInit } from '@nestjs/common';
 import {
+  AuditAction,
   BranchRole,
   EmployeeStatus,
   PayBasis,
@@ -20,6 +21,8 @@ import { PaginationMetaDto } from '../../common/dto/pagination-meta.dto.js';
 import { nowUtc, toBranchTime } from '../../common/utils/date-time.util.js';
 import { hashPassword } from '../../common/utils/hash.util.js';
 import { PrismaService } from '../../core/database/prisma.service.js';
+import { AuditService } from '../audit/audit.service.js';
+import { AUDIT_TABLES } from '../audit/dto/filter-audit-log.dto.js';
 import { AuthService } from '../auth/auth.service.js';
 import { TenantService } from '../tenant/tenant.service.js';
 import type {
@@ -111,13 +114,71 @@ const ALLOWED_STATUS_TRANSITIONS: Record<EmployeeStatus, EmployeeStatus[]> = {
   [EmployeeStatus.terminated]: [],
 };
 
+export type CompensationPeriodLockGuard = (
+  tenantId: string,
+  branchId: string,
+  period: string,
+) => Promise<boolean>;
+
+export type PayrollEligibleEmployee = Employee & {
+  compensationHistory: EmployeeCompensationHistory[];
+};
+
 @Injectable()
-export class EmployeeService {
+export class EmployeeService implements OnModuleInit {
+  private readonly compensationPeriodLockGuards: CompensationPeriodLockGuard[] =
+    [];
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly tenantService: TenantService,
     private readonly authService: AuthService,
+    private readonly auditService: AuditService,
   ) {}
+
+  onModuleInit(): void {
+    this.tenantService.registerBranchCloseGuard(async (tenantId, branchId) => {
+      const activeEmployees = await this.prisma.employee.count({
+        where: {
+          tenantId,
+          branchId,
+          deletedAt: null,
+          status: { in: [EmployeeStatus.active, EmployeeStatus.probation] },
+        },
+      });
+      if (activeEmployees > 0) {
+        throw new BusinessException(
+          ErrorCode.ERR_VALIDATION,
+          'Không thể đóng chi nhánh khi vẫn còn nhân sự đang hoạt động. Vui lòng điều chuyển hoặc chấm dứt hợp đồng nhân sự trước.',
+        );
+      }
+    });
+
+    this.tenantService.registerDepartmentDeleteGuard(
+      async (tenantId, branchId, departmentId) => {
+        const assignedEmployees = await this.prisma.employee.count({
+          where: {
+            tenantId,
+            branchId,
+            departmentId,
+            deletedAt: null,
+          },
+        });
+        if (assignedEmployees > 0) {
+          throw new BusinessException(
+            ErrorCode.ERR_VALIDATION,
+            'Không thể xóa phòng ban khi vẫn còn nhân sự trực thuộc. Vui lòng chuyển phòng ban cho nhân sự trước.',
+          );
+        }
+      },
+    );
+  }
+
+  registerCompensationPeriodLockGuard(
+    guard: CompensationPeriodLockGuard,
+  ): void {
+    this.compensationPeriodLockGuards.push(guard);
+  }
 
   // ───────────────────────── E1: Danh sách Nhân viên ─────────────────────────
 
@@ -344,7 +405,7 @@ export class EmployeeService {
         dto.branchId,
         dto.account.roles,
       );
-      await this.assertEmailAvailable(dto.account.email);
+      await this.authService.assertEmailAvailable(dto.account.email);
       if (dto.account.password) {
         passwordHash = await hashPassword(dto.account.password);
       }
@@ -367,27 +428,34 @@ export class EmployeeService {
       });
 
       if (dto.account) {
-        const user = await tx.user.create({
-          data: {
-            tenantId,
-            employeeId: emp.id,
-            email: dto.account.email,
-            phone: dto.phone,
-            passwordHash,
-            authVersion: 1,
-          },
-        });
-
-        await tx.userBranchRole.createMany({
-          data: normalizedRoles.map((r) => ({
-            userId: user.id,
-            branchId: r.branchId,
-            role: r.role,
-          })),
+        await this.authService.createEmployeeUserInTx(tx, {
+          tenantId,
+          employeeId: emp.id,
+          email: dto.account.email,
+          phone: dto.phone,
+          passwordHash,
+          roles: normalizedRoles,
         });
       }
 
       return emp.id;
+    });
+
+    await this.auditService.record({
+      tenantId,
+      actorId: actor.userId,
+      action: AuditAction.CREATE,
+      targetTable: AUDIT_TABLES.EMPLOYEES,
+      targetId: createdEmployeeId,
+      newValues: {
+        employeeCode: dto.employeeCode,
+        fullName: dto.fullName,
+        branchId: dto.branchId,
+        departmentId: dto.departmentId ?? null,
+        status: dto.status ?? EmployeeStatus.probation,
+        employmentStartDate: dto.employmentStartDate,
+        hasAccount: Boolean(dto.account),
+      },
     });
 
     return this.getEmployeeDetail(tenantId, actor, createdEmployeeId);
@@ -501,7 +569,7 @@ export class EmployeeService {
       }
     }
 
-    await this.prisma.employee.update({
+    const updatedEmp = await this.prisma.employee.update({
       where: { id: existing.id },
       data: {
         employeeCode: dto.employeeCode,
@@ -511,6 +579,26 @@ export class EmployeeService {
         dob: dobDate,
         phone: dto.phone,
         employmentStartDate: startDate,
+      },
+    });
+
+    await this.auditService.record({
+      tenantId,
+      actorId: actor.userId,
+      action: AuditAction.UPDATE,
+      targetTable: AUDIT_TABLES.EMPLOYEES,
+      targetId: existing.id,
+      oldValues: {
+        employeeCode: existing.employeeCode,
+        fullName: existing.fullName,
+        departmentId: existing.departmentId,
+        phone: existing.phone,
+      },
+      newValues: {
+        employeeCode: updatedEmp.employeeCode,
+        fullName: updatedEmp.fullName,
+        departmentId: updatedEmp.departmentId,
+        phone: updatedEmp.phone,
       },
     });
 
@@ -619,6 +707,22 @@ export class EmployeeService {
       await this.authService.revokeAllSessions(employee.user.id, tenantId);
     }
 
+    await this.auditService.record({
+      tenantId,
+      actorId: actor.userId,
+      action: AuditAction.UPDATE,
+      targetTable: AUDIT_TABLES.EMPLOYEES,
+      targetId: employee.id,
+      oldValues: {
+        status: employee.status,
+        terminationDate: this.formatYmdDate(employee.terminationDate),
+      },
+      newValues: {
+        status: dto.status,
+        terminationDate: this.formatYmdDate(terminationDate),
+      },
+    });
+
     return this.getEmployeeDetail(tenantId, actor, employee.id);
   }
 
@@ -714,6 +818,16 @@ export class EmployeeService {
           );
         }
 
+        const effectivePeriod = dto.effectiveFrom.slice(0, 7);
+        for (const guard of this.compensationPeriodLockGuards) {
+          if (await guard(tenantId, employee.branchId, effectivePeriod)) {
+            throw new BusinessException(
+              ErrorCode.ERR_PERIOD_LOCKED,
+              `Kỳ lương ${effectivePeriod} của chi nhánh đã bị khóa sổ, không thể thêm mức lương lùi vào kỳ đã khóa.`,
+            );
+          }
+        }
+
         const latest = await tx.employeeCompensationHistory.findFirst({
           where: { employeeId: employee.id, tenantId },
           orderBy: { effectiveFrom: 'desc' },
@@ -751,6 +865,22 @@ export class EmployeeService {
         });
       },
     );
+
+    await this.auditService.record({
+      tenantId,
+      actorId: actor.userId,
+      action: AuditAction.CREATE,
+      targetTable: AUDIT_TABLES.EMPLOYEE_COMPENSATIONS,
+      targetId: created.id,
+      newValues: {
+        employeeId: created.employeeId,
+        branchId: created.branchId,
+        contractType: created.contractType,
+        payBasis: created.payBasis,
+        rate: Number(created.rate),
+        effectiveFrom: this.formatYmdDate(created.effectiveFrom),
+      },
+    });
 
     return this.toCompensationView(created);
   }
@@ -804,28 +934,31 @@ export class EmployeeService {
       dto.roles,
     );
 
-    await this.assertEmailAvailable(dto.email);
+    await this.authService.assertEmailAvailable(dto.email);
     const passwordHash = dto.password ? await hashPassword(dto.password) : null;
 
-    await this.prisma.$transaction(async (tx) => {
-      const user = await tx.user.create({
-        data: {
-          tenantId,
-          employeeId: employee.id,
-          email: dto.email,
-          phone: employee.phone,
-          passwordHash,
-          authVersion: 1,
-        },
-      });
+    const createdUserId = await this.prisma.$transaction(async (tx) =>
+      this.authService.createEmployeeUserInTx(tx, {
+        tenantId,
+        employeeId: employee.id,
+        email: dto.email,
+        phone: employee.phone,
+        passwordHash,
+        roles: normalizedRoles,
+      }),
+    );
 
-      await tx.userBranchRole.createMany({
-        data: normalizedRoles.map((r) => ({
-          userId: user.id,
-          branchId: r.branchId,
-          role: r.role,
-        })),
-      });
+    await this.auditService.record({
+      tenantId,
+      actorId: actor.userId,
+      action: AuditAction.CREATE,
+      targetTable: AUDIT_TABLES.USERS,
+      targetId: createdUserId,
+      newValues: {
+        employeeId: employee.id,
+        email: dto.email,
+        roles: normalizedRoles,
+      },
     });
 
     return this.getEmployeeDetail(tenantId, actor, employee.id);
@@ -908,28 +1041,34 @@ export class EmployeeService {
       : undefined;
 
     await this.prisma.$transaction(async (tx) => {
-      if (passwordHash !== undefined) {
-        await tx.user.update({
-          where: { id: targetUser.id },
-          data: { passwordHash },
-        });
-      }
-
-      if (normalizedRoles !== undefined) {
-        await tx.userBranchRole.deleteMany({
-          where: { userId: targetUser.id },
-        });
-        await tx.userBranchRole.createMany({
-          data: normalizedRoles.map((r) => ({
-            userId: targetUser.id,
-            branchId: r.branchId,
-            role: r.role,
-          })),
-        });
-      }
+      await this.authService.updateEmployeeUserInTx(tx, {
+        userId: targetUser.id,
+        passwordHash,
+        roles: normalizedRoles,
+      });
     });
 
     await this.authService.revokeAllSessions(targetUser.id, tenantId);
+
+    await this.auditService.record({
+      tenantId,
+      actorId: actor.userId,
+      action: AuditAction.UPDATE,
+      targetTable: AUDIT_TABLES.USERS,
+      targetId: targetUser.id,
+      oldValues: {
+        employeeId: employee.id,
+        roles: targetUser.branchRoles.map((r) => ({
+          branchId: r.branchId,
+          role: r.role,
+        })),
+      },
+      newValues: {
+        employeeId: employee.id,
+        ...(normalizedRoles !== undefined ? { roles: normalizedRoles } : {}),
+        passwordChanged: passwordHash !== undefined,
+      },
+    });
 
     return this.getEmployeeDetail(tenantId, actor, employee.id);
   }
@@ -1006,33 +1145,15 @@ export class EmployeeService {
       });
 
       if (activeUser) {
-        const alreadyHasStaffInNewBranch = activeUser.branchRoles.some(
-          (r) =>
-            r.role === BranchRole.staff && r.branchId === dto.toBranchId,
-        );
-
-        await tx.userBranchRole.deleteMany({
-          where: {
-            userId: activeUser.id,
-            branchId: employee.branchId,
-            role: BranchRole.staff,
-          },
+        await this.authService.rebindStaffRoleOnBranchTransferInTx(tx, {
+          userId: activeUser.id,
+          existingRoles: activeUser.branchRoles.map((r) => ({
+            branchId: r.branchId,
+            role: r.role,
+          })),
+          fromBranchId: employee.branchId,
+          toBranchId: dto.toBranchId,
         });
-
-        const hadStaffInOldBranch = activeUser.branchRoles.some(
-          (r) =>
-            r.role === BranchRole.staff && r.branchId === employee.branchId,
-        );
-
-        if (hadStaffInOldBranch && !alreadyHasStaffInNewBranch) {
-          await tx.userBranchRole.create({
-            data: {
-              userId: activeUser.id,
-              branchId: dto.toBranchId,
-              role: BranchRole.staff,
-            },
-          });
-        }
       }
 
       const openComp = await tx.employeeCompensationHistory.findFirst({
@@ -1077,6 +1198,23 @@ export class EmployeeService {
       await this.authService.revokeAllSessions(activeUser.id, tenantId);
     }
 
+    await this.auditService.record({
+      tenantId,
+      actorId: actor.userId,
+      action: AuditAction.UPDATE,
+      targetTable: AUDIT_TABLES.EMPLOYEES,
+      targetId: employee.id,
+      oldValues: {
+        branchId: employee.branchId,
+        departmentId: employee.departmentId,
+      },
+      newValues: {
+        branchId: dto.toBranchId,
+        departmentId: dto.departmentId ?? null,
+        effectiveDate: dto.effectiveDate,
+      },
+    });
+
     return this.getEmployeeDetail(tenantId, actor, employee.id);
   }
 
@@ -1115,16 +1253,24 @@ export class EmployeeService {
       });
 
       if (activeUserId) {
-        await tx.user.update({
-          where: { id: activeUserId },
-          data: { deletedAt: archivedAt },
-        });
+        await this.authService.softDeleteUserInTx(tx, activeUserId, archivedAt);
       }
     });
 
     if (activeUserId) {
       await this.authService.revokeAllSessions(activeUserId, tenantId);
     }
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.DELETE,
+      targetTable: AUDIT_TABLES.EMPLOYEES,
+      targetId: employee.id,
+      newValues: {
+        employeeCode: employee.employeeCode,
+        deletedAt: archivedAt,
+      },
+    });
 
     return null;
   }
@@ -1134,8 +1280,10 @@ export class EmployeeService {
   async getActiveEmployeeOrThrow(
     tenantId: string,
     employeeId: string,
+    tx?: Prisma.TransactionClient,
   ): Promise<Employee> {
-    const employee = await this.prisma.employee.findFirst({
+    const client = tx ?? this.prisma;
+    const employee = await client.employee.findFirst({
       where: { id: employeeId, tenantId, deletedAt: null },
     });
 
@@ -1189,6 +1337,115 @@ export class EmployeeService {
         status: { in: [EmployeeStatus.active, EmployeeStatus.probation] },
       },
       orderBy: { employeeCode: 'asc' },
+    });
+  }
+
+  async listEmployeesPaginatedForInternal(params: {
+    tenantId: string;
+    branchScope: 'ALL' | string[];
+    branchId?: string;
+    employeeId?: string;
+    search?: string;
+    page: number;
+    limit: number;
+  }): Promise<{ total: number; employees: Employee[] }> {
+    const search = params.search?.trim();
+    const where: Prisma.EmployeeWhereInput = {
+      tenantId: params.tenantId,
+      deletedAt: null,
+      ...(params.employeeId ? { id: params.employeeId } : {}),
+      ...(params.branchId
+        ? { branchId: params.branchId }
+        : params.branchScope === 'ALL'
+          ? {}
+          : { branchId: { in: params.branchScope } }),
+      ...(search
+        ? {
+            OR: [
+              { employeeCode: { contains: search, mode: 'insensitive' } },
+              { fullName: { contains: search, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    };
+
+    const [total, employees] = await this.prisma.$transaction([
+      this.prisma.employee.count({ where }),
+      this.prisma.employee.findMany({
+        where,
+        orderBy: { employeeCode: 'asc' },
+        skip: (params.page - 1) * params.limit,
+        take: params.limit,
+      }),
+    ]);
+
+    return { total, employees };
+  }
+
+  async listPayrollEligibleEmployeesForBranchPeriod(params: {
+    tenantId: string;
+    branchId: string;
+    periodStart: Date;
+    periodEnd: Date;
+  }): Promise<PayrollEligibleEmployee[]> {
+    const branchCompOverlapFilter: Prisma.EmployeeCompensationHistoryWhereInput =
+      {
+        tenantId: params.tenantId,
+        branchId: params.branchId,
+        effectiveFrom: { lte: params.periodEnd },
+        OR: [
+          { effectiveTo: null },
+          { effectiveTo: { gte: params.periodStart } },
+        ],
+      };
+
+    return this.prisma.employee.findMany({
+      where: {
+        tenantId: params.tenantId,
+        deletedAt: null,
+        employmentStartDate: { lte: params.periodEnd },
+        AND: [
+          {
+            OR: [
+              { terminationDate: null },
+              { terminationDate: { gte: params.periodStart } },
+            ],
+          },
+          {
+            OR: [
+              { compensationHistory: { some: branchCompOverlapFilter } },
+              { branchId: params.branchId },
+            ],
+          },
+        ],
+      },
+      include: {
+        compensationHistory: {
+          where: branchCompOverlapFilter,
+          orderBy: { effectiveFrom: 'asc' },
+        },
+      },
+      orderBy: { employeeCode: 'asc' },
+    });
+  }
+
+  async findActiveEmployeeForFallback(
+    tenantId: string,
+    identifier: { employeeId?: string; employeeCode?: string },
+  ): Promise<Employee | null> {
+    if (!identifier.employeeId && !identifier.employeeCode) {
+      return null;
+    }
+
+    return this.prisma.employee.findFirst({
+      where: {
+        tenantId,
+        deletedAt: null,
+        status: { in: [EmployeeStatus.active, EmployeeStatus.probation] },
+        ...(identifier.employeeId
+          ? { id: identifier.employeeId }
+          : { employeeCode: identifier.employeeCode?.trim().toUpperCase() }),
+      },
     });
   }
 
@@ -1390,20 +1647,6 @@ export class EmployeeService {
         ? 'Mã nhân viên thuộc về một hồ sơ đã lưu trữ, vui lòng chọn mã khác.'
         : 'Mã nhân viên đã tồn tại trong hệ thống.',
     );
-  }
-
-  private async assertEmailAvailable(email: string): Promise<void> {
-    const existing = await this.prisma.user.findUnique({
-      where: { email },
-      select: { id: true },
-    });
-
-    if (existing) {
-      throw new BusinessException(
-        ErrorCode.ERR_CONFLICT,
-        'Địa chỉ email này đã được sử dụng cho một tài khoản khác.',
-      );
-    }
   }
 
   private parseYmdDateOrThrow(ymd: string, fieldLabel: string): Date {

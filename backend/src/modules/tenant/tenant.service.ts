@@ -1,9 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import {
-  EmployeeStatus,
+  AuditAction,
   Prisma,
   type Branch,
   type Department,
+  type Holiday,
 } from '@prisma/client';
 import {
   BusinessException,
@@ -19,8 +20,18 @@ import { PaginationMetaDto } from '../../common/dto/pagination-meta.dto.js';
 import type { PaginationDto } from '../../common/dto/pagination.dto.js';
 import { nowUtc } from '../../common/utils/date-time.util.js';
 import { PrismaService } from '../../core/database/prisma.service.js';
+import { AuditService } from '../audit/audit.service.js';
+import { AUDIT_TABLES } from '../audit/dto/filter-audit-log.dto.js';
 import type { CreateBranchDto, UpdateBranchDto } from './dto/create-branch.dto.js';
-import type { CreateDepartmentDto } from './dto/create-department.dto.js';
+import type {
+  CreateDepartmentDto,
+  UpdateDepartmentDto,
+} from './dto/create-department.dto.js';
+import type {
+  CreateHolidayDto,
+  FilterHolidayDto,
+  UpdateHolidayDto,
+} from './dto/holiday.dto.js';
 import type { UpdateSettingsDto } from './dto/update-settings.dto.js';
 
 export interface TenantSettingsView {
@@ -40,11 +51,60 @@ export interface TenantOverview {
   settings: TenantSettingsView;
 }
 
+export interface HolidayView {
+  id: string;
+  tenantId: string | null;
+  branchId: string | null;
+  name: string;
+  startDate: string;
+  endDate: string;
+  isPaid: boolean;
+  multiplierRate: number;
+  createdAt: Date;
+}
+
 export type BranchWithDepartments = Branch & { departments: Department[] };
+
+export type BranchCloseGuard = (
+  tenantId: string,
+  branchId: string,
+) => Promise<void>;
+
+export type DepartmentDeleteGuard = (
+  tenantId: string,
+  branchId: string,
+  departmentId: string,
+) => Promise<void>;
+
+export type HolidayPeriodLockGuard = (params: {
+  tenantId: string;
+  branchId: string | null;
+  startDate: Date;
+  endDate: Date;
+}) => Promise<void>;
 
 @Injectable()
 export class TenantService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly branchCloseGuards: BranchCloseGuard[] = [];
+  private readonly departmentDeleteGuards: DepartmentDeleteGuard[] = [];
+  private readonly holidayPeriodLockGuards: HolidayPeriodLockGuard[] = [];
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
+
+  registerBranchCloseGuard(guard: BranchCloseGuard): void {
+    this.branchCloseGuards.push(guard);
+  }
+
+  registerDepartmentDeleteGuard(guard: DepartmentDeleteGuard): void {
+    this.departmentDeleteGuards.push(guard);
+  }
+
+  registerHolidayPeriodLockGuard(guard: HolidayPeriodLockGuard): void {
+    this.holidayPeriodLockGuards.push(guard);
+  }
 
   // ───────────────────────── T1, T2: Công ty & Cấu hình ─────────────────────────
 
@@ -89,7 +149,7 @@ export class TenantService {
 
     const tenant = await this.prisma.tenant.findUnique({
       where: { id: tenantId },
-      select: { id: true },
+      include: { settings: true },
     });
     if (!tenant) {
       throw new BusinessException(
@@ -98,7 +158,9 @@ export class TenantService {
       );
     }
 
-    await this.prisma.tenantSettings.upsert({
+    const beforeSettings = this.toSettingsView(tenant.settings);
+
+    const savedSettings = await this.prisma.tenantSettings.upsert({
       where: { tenantId },
       update: {
         faceMatchThreshold: dto.faceMatchThreshold,
@@ -114,7 +176,18 @@ export class TenantService {
       },
     });
 
-    return this.getSettings(tenantId);
+    const updatedOverview = await this.getSettings(tenantId);
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.UPDATE,
+      targetTable: AUDIT_TABLES.TENANT_SETTINGS,
+      targetId: savedSettings.id,
+      oldValues: { ...beforeSettings },
+      newValues: { ...updatedOverview.settings },
+    });
+
+    return updatedOverview;
   }
 
   // ───────────────────────── T3, T4: Đọc Chi nhánh ─────────────────────────
@@ -183,7 +256,7 @@ export class TenantService {
   async createBranch(tenantId: string, dto: CreateBranchDto): Promise<Branch> {
     await this.assertBranchCodeAvailable(tenantId, dto.code);
 
-    return this.prisma.branch.create({
+    const created = await this.prisma.branch.create({
       data: {
         tenantId,
         name: dto.name,
@@ -202,6 +275,21 @@ export class TenantService {
         availabilityCutoffTime: dto.availabilityCutoffTime,
       },
     });
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.CREATE,
+      targetTable: AUDIT_TABLES.BRANCHES,
+      targetId: created.id,
+      newValues: {
+        code: created.code,
+        name: created.name,
+        timezone: created.timezone,
+        currency: created.currency,
+      },
+    });
+
+    return created;
   }
 
   async updateBranch(
@@ -215,7 +303,7 @@ export class TenantService {
       await this.assertBranchCodeAvailable(tenantId, dto.code, branchId);
     }
 
-    return this.prisma.branch.update({
+    const updated = await this.prisma.branch.update({
       where: { id: branchId },
       data: {
         name: dto.name,
@@ -234,42 +322,52 @@ export class TenantService {
         availabilityCutoffTime: dto.availabilityCutoffTime,
       },
     });
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.UPDATE,
+      targetTable: AUDIT_TABLES.BRANCHES,
+      targetId: updated.id,
+      oldValues: {
+        code: current.code,
+        name: current.name,
+        timezone: current.timezone,
+        currency: current.currency,
+        availabilityCutoffDay: current.availabilityCutoffDay,
+        availabilityCutoffTime: current.availabilityCutoffTime,
+      },
+      newValues: {
+        code: updated.code,
+        name: updated.name,
+        timezone: updated.timezone,
+        currency: updated.currency,
+        availabilityCutoffDay: updated.availabilityCutoffDay,
+        availabilityCutoffTime: updated.availabilityCutoffTime,
+      },
+    });
+
+    return updated;
   }
 
   async deleteBranch(tenantId: string, branchId: string): Promise<null> {
     await this.getActiveBranchOrThrow(tenantId, branchId);
 
-    const [activeEmployees, activeKiosks] = await Promise.all([
-      this.prisma.employee.count({
-        where: {
-          tenantId,
-          branchId,
-          deletedAt: null,
-          status: { in: [EmployeeStatus.active, EmployeeStatus.probation] },
-        },
-      }),
-      this.prisma.kiosk.count({
-        where: { tenantId, branchId, deletedAt: null },
-      }),
-    ]);
-
-    if (activeEmployees > 0) {
-      throw new BusinessException(
-        ErrorCode.ERR_VALIDATION,
-        'Không thể đóng chi nhánh khi vẫn còn nhân sự đang hoạt động. Vui lòng điều chuyển hoặc chấm dứt hợp đồng nhân sự trước.',
-      );
+    for (const guard of this.branchCloseGuards) {
+      await guard(tenantId, branchId);
     }
 
-    if (activeKiosks > 0) {
-      throw new BusinessException(
-        ErrorCode.ERR_VALIDATION,
-        'Không thể đóng chi nhánh khi vẫn còn thiết bị Kiosk đang được ghép đôi. Vui lòng gỡ thiết bị trước.',
-      );
-    }
-
+    const closedAt = nowUtc();
     await this.prisma.branch.update({
       where: { id: branchId },
-      data: { deletedAt: nowUtc() },
+      data: { deletedAt: closedAt },
+    });
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.DELETE,
+      targetTable: AUDIT_TABLES.BRANCHES,
+      targetId: branchId,
+      newValues: { deletedAt: closedAt },
     });
 
     return null;
@@ -307,7 +405,7 @@ export class TenantService {
       );
     }
 
-    return this.prisma.department.create({
+    const created = await this.prisma.department.create({
       data: {
         tenantId,
         branchId,
@@ -315,6 +413,361 @@ export class TenantService {
         code: dto.code,
       },
     });
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.CREATE,
+      targetTable: AUDIT_TABLES.DEPARTMENTS,
+      targetId: created.id,
+      newValues: {
+        branchId: created.branchId,
+        code: created.code,
+        name: created.name,
+      },
+    });
+
+    return created;
+  }
+
+  async updateDepartment(
+    tenantId: string,
+    branchId: string,
+    departmentId: string,
+    dto: UpdateDepartmentDto,
+  ): Promise<Department> {
+    if (dto.name === undefined && dto.code === undefined) {
+      throw new BusinessException(
+        ErrorCode.ERR_VALIDATION,
+        'Cần cung cấp ít nhất tên (name) hoặc mã phòng ban (code) để cập nhật.',
+      );
+    }
+
+    await this.getActiveBranchOrThrow(tenantId, branchId);
+    const current = await this.assertDepartmentInBranch(
+      tenantId,
+      branchId,
+      departmentId,
+    );
+
+    if (dto.code !== undefined && dto.code !== current.code) {
+      const conflict = await this.prisma.department.findFirst({
+        where: {
+          branchId,
+          code: dto.code,
+          id: { not: departmentId },
+        },
+        select: { id: true },
+      });
+      if (conflict) {
+        throw new BusinessException(
+          ErrorCode.ERR_CONFLICT,
+          'Mã phòng ban đã tồn tại trong chi nhánh này.',
+        );
+      }
+    }
+
+    const updated = await this.prisma.department.update({
+      where: { id: departmentId },
+      data: {
+        ...(dto.name !== undefined ? { name: dto.name } : {}),
+        ...(dto.code !== undefined ? { code: dto.code } : {}),
+      },
+    });
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.UPDATE,
+      targetTable: AUDIT_TABLES.DEPARTMENTS,
+      targetId: updated.id,
+      oldValues: {
+        branchId: current.branchId,
+        code: current.code,
+        name: current.name,
+      },
+      newValues: {
+        branchId: updated.branchId,
+        code: updated.code,
+        name: updated.name,
+      },
+    });
+
+    return updated;
+  }
+
+  async deleteDepartment(
+    tenantId: string,
+    branchId: string,
+    departmentId: string,
+  ): Promise<null> {
+    await this.getActiveBranchOrThrow(tenantId, branchId);
+    const current = await this.assertDepartmentInBranch(
+      tenantId,
+      branchId,
+      departmentId,
+    );
+
+    for (const guard of this.departmentDeleteGuards) {
+      await guard(tenantId, branchId, departmentId);
+    }
+
+    await this.prisma.department.delete({
+      where: { id: departmentId },
+    });
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.DELETE,
+      targetTable: AUDIT_TABLES.DEPARTMENTS,
+      targetId: departmentId,
+      oldValues: {
+        branchId: current.branchId,
+        code: current.code,
+        name: current.name,
+      },
+    });
+
+    return null;
+  }
+
+  // ───────────────────────── T10: Quản lý Lịch Nghỉ lễ (Holiday) ─────────────────────────
+
+  async listHolidays(
+    tenantId: string,
+    query: FilterHolidayDto,
+  ): Promise<HolidayView[]> {
+    if (query.branchId) {
+      await this.getActiveBranchOrThrow(tenantId, query.branchId);
+    }
+
+    const andFilters: Prisma.HolidayWhereInput[] = [
+      { OR: [{ tenantId }, { tenantId: null }] },
+    ];
+
+    if (query.branchId) {
+      andFilters.push({
+        OR: [{ branchId: query.branchId }, { branchId: null }],
+      });
+    }
+
+    if (query.year !== undefined) {
+      const yearStart = new Date(`${query.year}-01-01T00:00:00.000Z`);
+      const yearEnd = new Date(`${query.year}-12-31T00:00:00.000Z`);
+      andFilters.push({
+        startDate: { lte: yearEnd },
+        endDate: { gte: yearStart },
+      });
+    }
+
+    const rows = await this.prisma.holiday.findMany({
+      where: { AND: andFilters },
+      orderBy: [{ startDate: 'asc' }, { createdAt: 'asc' }],
+    });
+
+    return rows.map((row) => this.toHolidayView(row));
+  }
+
+  async createHoliday(
+    tenantId: string,
+    dto: CreateHolidayDto,
+  ): Promise<HolidayView> {
+    const startDate = this.parseYmdDateOrThrow(dto.startDate, 'startDate');
+    const endDate = this.parseYmdDateOrThrow(dto.endDate, 'endDate');
+
+    if (endDate.getTime() < startDate.getTime()) {
+      throw new BusinessException(
+        ErrorCode.ERR_VALIDATION,
+        'Ngày kết thúc nghỉ lễ (endDate) không được nhỏ hơn ngày bắt đầu (startDate).',
+      );
+    }
+
+    const branchId = dto.branchId ?? null;
+    if (branchId) {
+      await this.getActiveBranchOrThrow(tenantId, branchId);
+    }
+
+    await this.assertHolidayRangeUnlocked({
+      tenantId,
+      branchId,
+      startDate,
+      endDate,
+    });
+
+    const created = await this.prisma.holiday.create({
+      data: {
+        tenantId,
+        branchId,
+        name: dto.name,
+        startDate,
+        endDate,
+        isPaid: dto.isPaid ?? true,
+        multiplierRate: dto.multiplierRate ?? 3.0,
+      },
+    });
+
+    const view = this.toHolidayView(created);
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.CREATE,
+      targetTable: AUDIT_TABLES.HOLIDAYS,
+      targetId: created.id,
+      newValues: {
+        name: view.name,
+        branchId: view.branchId,
+        startDate: view.startDate,
+        endDate: view.endDate,
+        isPaid: view.isPaid,
+        multiplierRate: view.multiplierRate,
+      },
+    });
+
+    return view;
+  }
+
+  async updateHoliday(
+    tenantId: string,
+    holidayId: string,
+    dto: UpdateHolidayDto,
+  ): Promise<HolidayView> {
+    if (
+      dto.name === undefined &&
+      dto.startDate === undefined &&
+      dto.endDate === undefined &&
+      dto.branchId === undefined &&
+      dto.isPaid === undefined &&
+      dto.multiplierRate === undefined
+    ) {
+      throw new BusinessException(
+        ErrorCode.ERR_VALIDATION,
+        'Cần cung cấp ít nhất một thông tin ngày nghỉ lễ để cập nhật.',
+      );
+    }
+
+    const current = await this.prisma.holiday.findFirst({
+      where: { id: holidayId, tenantId },
+    });
+    if (!current) {
+      throw new BusinessException(
+        ErrorCode.ERR_NOT_FOUND,
+        'Không tìm thấy ngày nghỉ lễ của doanh nghiệp.',
+      );
+    }
+
+    const nextStartDate = dto.startDate
+      ? this.parseYmdDateOrThrow(dto.startDate, 'startDate')
+      : current.startDate;
+    const nextEndDate = dto.endDate
+      ? this.parseYmdDateOrThrow(dto.endDate, 'endDate')
+      : current.endDate;
+
+    if (nextEndDate.getTime() < nextStartDate.getTime()) {
+      throw new BusinessException(
+        ErrorCode.ERR_VALIDATION,
+        'Ngày kết thúc nghỉ lễ (endDate) không được nhỏ hơn ngày bắt đầu (startDate).',
+      );
+    }
+
+    const nextBranchId =
+      dto.branchId !== undefined ? dto.branchId : current.branchId;
+    if (nextBranchId) {
+      await this.getActiveBranchOrThrow(tenantId, nextBranchId);
+    }
+
+    await this.assertHolidayRangeUnlocked({
+      tenantId,
+      branchId: current.branchId,
+      startDate: current.startDate,
+      endDate: current.endDate,
+    });
+    await this.assertHolidayRangeUnlocked({
+      tenantId,
+      branchId: nextBranchId,
+      startDate: nextStartDate,
+      endDate: nextEndDate,
+    });
+
+    const beforeView = this.toHolidayView(current);
+
+    const updated = await this.prisma.holiday.update({
+      where: { id: holidayId },
+      data: {
+        ...(dto.name !== undefined ? { name: dto.name } : {}),
+        startDate: nextStartDate,
+        endDate: nextEndDate,
+        branchId: nextBranchId,
+        ...(dto.isPaid !== undefined ? { isPaid: dto.isPaid } : {}),
+        ...(dto.multiplierRate !== undefined
+          ? { multiplierRate: dto.multiplierRate }
+          : {}),
+      },
+    });
+
+    const afterView = this.toHolidayView(updated);
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.UPDATE,
+      targetTable: AUDIT_TABLES.HOLIDAYS,
+      targetId: updated.id,
+      oldValues: {
+        name: beforeView.name,
+        branchId: beforeView.branchId,
+        startDate: beforeView.startDate,
+        endDate: beforeView.endDate,
+        isPaid: beforeView.isPaid,
+        multiplierRate: beforeView.multiplierRate,
+      },
+      newValues: {
+        name: afterView.name,
+        branchId: afterView.branchId,
+        startDate: afterView.startDate,
+        endDate: afterView.endDate,
+        isPaid: afterView.isPaid,
+        multiplierRate: afterView.multiplierRate,
+      },
+    });
+
+    return afterView;
+  }
+
+  async deleteHoliday(tenantId: string, holidayId: string): Promise<null> {
+    const current = await this.prisma.holiday.findFirst({
+      where: { id: holidayId, tenantId },
+    });
+    if (!current) {
+      throw new BusinessException(
+        ErrorCode.ERR_NOT_FOUND,
+        'Không tìm thấy ngày nghỉ lễ của doanh nghiệp.',
+      );
+    }
+
+    await this.assertHolidayRangeUnlocked({
+      tenantId,
+      branchId: current.branchId,
+      startDate: current.startDate,
+      endDate: current.endDate,
+    });
+
+    const beforeView = this.toHolidayView(current);
+
+    await this.prisma.holiday.delete({
+      where: { id: holidayId },
+    });
+
+    await this.auditService.record({
+      tenantId,
+      action: AuditAction.DELETE,
+      targetTable: AUDIT_TABLES.HOLIDAYS,
+      targetId: holidayId,
+      oldValues: {
+        name: beforeView.name,
+        branchId: beforeView.branchId,
+        startDate: beforeView.startDate,
+        endDate: beforeView.endDate,
+        isPaid: beforeView.isPaid,
+        multiplierRate: beforeView.multiplierRate,
+      },
+    });
+
+    return null;
   }
 
   // ───────────────────────── T9: API nội bộ cho phân hệ khác ─────────────────────────
@@ -352,6 +805,43 @@ export class TenantService {
       );
     }
     return department;
+  }
+
+  async findHolidayOnDate(
+    tenantId: string,
+    branchId: string,
+    date: Date,
+  ): Promise<Holiday | null> {
+    return this.prisma.holiday.findFirst({
+      where: {
+        AND: [
+          { OR: [{ tenantId }, { tenantId: null }] },
+          { OR: [{ branchId }, { branchId: null }] },
+          { startDate: { lte: date } },
+          { endDate: { gte: date } },
+        ],
+      },
+      orderBy: [{ branchId: 'desc' }, { startDate: 'desc' }],
+    });
+  }
+
+  async listHolidaysInRange(
+    tenantId: string,
+    branchId: string,
+    startDate: Date,
+    endDate: Date,
+  ): Promise<Holiday[]> {
+    return this.prisma.holiday.findMany({
+      where: {
+        AND: [
+          { OR: [{ tenantId }, { tenantId: null }] },
+          { OR: [{ branchId }, { branchId: null }] },
+          { startDate: { lte: endDate } },
+          { endDate: { gte: startDate } },
+        ],
+      },
+      orderBy: { startDate: 'asc' },
+    });
   }
 
   // ───────────────────────── Helpers ─────────────────────────
@@ -406,5 +896,44 @@ export class TenantService {
       autoClockoutHours: settings.autoClockoutHours,
       updatedAt: settings.updatedAt,
     };
+  }
+
+  private toHolidayView(holiday: Holiday): HolidayView {
+    return {
+      id: holiday.id,
+      tenantId: holiday.tenantId,
+      branchId: holiday.branchId,
+      name: holiday.name,
+      startDate: holiday.startDate.toISOString().slice(0, 10),
+      endDate: holiday.endDate.toISOString().slice(0, 10),
+      isPaid: holiday.isPaid,
+      multiplierRate: Number(holiday.multiplierRate),
+      createdAt: holiday.createdAt,
+    };
+  }
+
+  private parseYmdDateOrThrow(ymd: string, fieldLabel: string): Date {
+    const parsed = new Date(`${ymd}T00:00:00.000Z`);
+    if (
+      Number.isNaN(parsed.getTime()) ||
+      parsed.toISOString().slice(0, 10) !== ymd
+    ) {
+      throw new BusinessException(
+        ErrorCode.ERR_VALIDATION,
+        `Ngày ${fieldLabel} (${ymd}) không hợp lệ.`,
+      );
+    }
+    return parsed;
+  }
+
+  private async assertHolidayRangeUnlocked(params: {
+    tenantId: string;
+    branchId: string | null;
+    startDate: Date;
+    endDate: Date;
+  }): Promise<void> {
+    for (const guard of this.holidayPeriodLockGuards) {
+      await guard(params);
+    }
   }
 }

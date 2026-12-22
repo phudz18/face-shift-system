@@ -1,8 +1,10 @@
 import {
   Body,
   Controller,
+  Get,
   HttpCode,
   HttpStatus,
+  Patch,
   Post,
   Req,
 } from '@nestjs/common';
@@ -13,6 +15,7 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import type { Request } from 'express';
+import { CurrentTenant } from '../../common/decorators/current-tenant.decorator.js';
 import {
   CurrentUser,
   type AuthenticatedUser,
@@ -20,9 +23,11 @@ import {
 import { Public } from '../../common/decorators/public.decorator.js';
 import {
   AuthService,
+  type AuthMeProfile,
   type AuthRequestMeta,
   type AuthTokenResponse,
 } from './auth.service.js';
+import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { GoogleLoginDto } from './dto/google-login.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RefreshTokenDto } from './dto/refresh-token.dto.js';
@@ -86,6 +91,33 @@ export class AuthController {
   @ApiResponse({ status: 200, description: 'Đăng xuất thành công' })
   async logout(@CurrentUser() user: AuthenticatedUser): Promise<null> {
     return this.authService.logout(user.userId, user.sessionId);
+  }
+
+  @ApiBearerAuth()
+  @Get('me')
+  @ApiOperation({
+    summary:
+      'Lấy thông tin hồ sơ tài khoản đang đăng nhập kèm thông tin nhân sự & quyền chi nhánh',
+  })
+  async getMe(
+    @CurrentUser() user: AuthenticatedUser,
+    @CurrentTenant() tenantId: string,
+  ): Promise<AuthMeProfile> {
+    return this.authService.getMe(user.userId, tenantId);
+  }
+
+  @ApiBearerAuth()
+  @Patch('change-password')
+  @ApiOperation({
+    summary:
+      'Tự thay đổi mật khẩu tài khoản cá nhân (thu hồi phiên trên các thiết bị khác & cấp cặp Token mới)',
+  })
+  async changePassword(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ChangePasswordDto,
+    @Req() req: Request,
+  ): Promise<AuthTokenResponse> {
+    return this.authService.changePassword(user, dto, this.extractMeta(req));
   }
 
   private extractMeta(req: Request): AuthRequestMeta {

@@ -15,7 +15,14 @@ export class CorrelationIdMiddleware implements NestMiddleware {
     req.correlationId = correlationId;
     res.setHeader('X-Correlation-Id', correlationId);
 
-    TenantContext.run({ correlationId }, () => {
+    const forwarded = req.headers['x-forwarded-for'];
+    const rawIp =
+      typeof forwarded === 'string' && forwarded.trim().length > 0
+        ? (forwarded.split(',')[0]?.trim() ?? req.ip)
+        : req.ip;
+    const ipAddress = rawIp ? rawIp.slice(0, 64) : undefined;
+
+    TenantContext.run({ correlationId, ipAddress }, () => {
       next();
     });
   }

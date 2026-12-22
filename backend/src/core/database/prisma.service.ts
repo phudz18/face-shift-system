@@ -6,6 +6,32 @@ import {
 } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 
+function buildResilientDatabaseUrl(
+  rawUrl: string | undefined,
+): string | undefined {
+  if (!rawUrl) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.searchParams.has('connect_timeout')) {
+      parsed.searchParams.set('connect_timeout', '8');
+    }
+    if (!parsed.searchParams.has('pool_timeout')) {
+      parsed.searchParams.set('pool_timeout', '20');
+    }
+    if (
+      !parsed.searchParams.has('connection_limit') &&
+      parsed.hostname.endsWith('.pooler.supabase.com')
+    ) {
+      parsed.searchParams.set('connection_limit', '5');
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 @Injectable()
 export class PrismaService
   extends PrismaClient
@@ -14,7 +40,9 @@ export class PrismaService
   private readonly logger = new Logger(PrismaService.name);
 
   constructor() {
+    const datasourceUrl = buildResilientDatabaseUrl(process.env.DATABASE_URL);
     super({
+      ...(datasourceUrl ? { datasourceUrl } : {}),
       log:
         process.env.NODE_ENV === 'development'
           ? ['warn', 'error']

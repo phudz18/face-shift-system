@@ -3,7 +3,10 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import {
+  AuditAction,
+  BranchRole,
   EmployeeStatus,
+  Prisma,
   type Employee,
   type Tenant,
   type User,
@@ -17,12 +20,20 @@ import {
   LOGIN_LOCK_SECONDS,
   LOGIN_MAX_ATTEMPTS,
 } from '../../common/constants/system.constant.js';
-import type { BranchRoleAssignment } from '../../common/decorators/current-user.decorator.js';
+import type {
+  AuthenticatedUser,
+  BranchRoleAssignment,
+} from '../../common/decorators/current-user.decorator.js';
 import { nowUtc } from '../../common/utils/date-time.util.js';
-import { comparePassword, sha256Hex } from '../../common/utils/hash.util.js';
+import {
+  comparePassword,
+  hashPassword,
+  sha256Hex,
+} from '../../common/utils/hash.util.js';
 import type { JwtConfig } from '../../config/jwt.config.js';
 import { PrismaService } from '../../core/database/prisma.service.js';
 import { RedisService } from '../../core/redis/redis.service.js';
+import type { ChangePasswordDto } from './dto/change-password.dto.js';
 import type { GoogleLoginDto } from './dto/google-login.dto.js';
 import type { LoginDto } from './dto/login.dto.js';
 import type { RefreshTokenDto } from './dto/refresh-token.dto.js';
@@ -77,6 +88,38 @@ export interface AuthUserProfile {
   branchRoles: BranchRoleAssignment[];
 }
 
+export interface AuthMeProfile extends AuthUserProfile {
+  phone: string | null;
+  hasPassword: boolean;
+  googleLinked: boolean;
+  employee: {
+    id: string;
+    employeeCode: string;
+    fullName: string;
+    branchId: string;
+    departmentId: string | null;
+    status: EmployeeStatus;
+  } | null;
+}
+
+export type AuthAuditHook = (params: {
+  tenantId: string;
+  actorId: string;
+  action: AuditAction;
+  targetTable: string;
+  targetId: string;
+  oldValues?: Record<string, unknown> | null;
+  newValues?: Record<string, unknown> | null;
+}) => Promise<void>;
+
+export interface AuditActorSummary {
+  id: string;
+  email: string;
+  employeeId: string | null;
+  employeeCode: string | null;
+  fullName: string | null;
+}
+
 export interface AuthTokenResponse {
   accessToken: string;
   refreshToken: string;
@@ -97,6 +140,7 @@ const DEFAULT_REFRESH_TTL_SECONDS = 604800; // 7d
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+  private auditHook: AuthAuditHook | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -105,6 +149,10 @@ export class AuthService {
     private readonly configService: ConfigService,
     private readonly googleStrategy: GoogleStrategy,
   ) {}
+
+  registerAuditHook(hook: AuthAuditHook): void {
+    this.auditHook = hook;
+  }
 
   /**
    * Luồng L1: Đăng nhập bằng Email + Mật khẩu
@@ -357,6 +405,292 @@ export class AuthService {
   }
 
   /**
+   * Luồng L9: Lấy thông tin hồ sơ tài khoản đang đăng nhập kèm thông tin nhân sự & quyền chi nhánh
+   */
+  async getMe(userId: string, tenantId: string): Promise<AuthMeProfile> {
+    const user = await this.prisma.user.findFirst({
+      where: {
+        id: userId,
+        tenantId,
+        deletedAt: null,
+      },
+      include: {
+        tenant: true,
+        employee: true,
+        branchRoles: true,
+      },
+    });
+
+    if (!user) {
+      throw new BusinessException(
+        ErrorCode.ERR_UNAUTHORIZED,
+        'Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.',
+      );
+    }
+
+    this.assertUserCanAuthenticate(user);
+
+    const activeEmployee =
+      user.employee && user.employee.deletedAt === null ? user.employee : null;
+
+    return {
+      id: user.id,
+      email: user.email,
+      phone: user.phone ?? activeEmployee?.phone ?? null,
+      tenantId: user.tenantId,
+      tenantName: user.tenant.name,
+      employeeId: activeEmployee?.id ?? null,
+      fullName: activeEmployee?.fullName ?? null,
+      hasPassword: Boolean(user.passwordHash),
+      googleLinked: Boolean(user.googleSubject),
+      employee: activeEmployee
+        ? {
+            id: activeEmployee.id,
+            employeeCode: activeEmployee.employeeCode,
+            fullName: activeEmployee.fullName,
+            branchId: activeEmployee.branchId,
+            departmentId: activeEmployee.departmentId,
+            status: activeEmployee.status,
+          }
+        : null,
+      branchRoles: user.branchRoles.map((r) => ({
+        branchId: r.branchId,
+        role: r.role,
+      })),
+    };
+  }
+
+  /**
+   * Luồng L10: Tự thay đổi mật khẩu tài khoản cá nhân (thu hồi các phiên khác & cấp cặp Token mới)
+   */
+  async changePassword(
+    actor: AuthenticatedUser,
+    dto: ChangePasswordDto,
+    meta: AuthRequestMeta,
+  ): Promise<AuthTokenResponse> {
+    const user = await this.prisma.user.findFirst({
+      where: {
+        id: actor.userId,
+        tenantId: actor.tenantId,
+        deletedAt: null,
+      },
+      include: {
+        tenant: true,
+        employee: true,
+        branchRoles: true,
+      },
+    });
+
+    if (!user) {
+      throw new BusinessException(
+        ErrorCode.ERR_UNAUTHORIZED,
+        'Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.',
+      );
+    }
+
+    this.assertUserCanAuthenticate(user);
+
+    if (user.passwordHash) {
+      if (!dto.currentPassword) {
+        throw new BusinessException(
+          ErrorCode.ERR_VALIDATION,
+          'Vui lòng nhập mật khẩu hiện tại (currentPassword).',
+        );
+      }
+
+      const isCurrentValid = await comparePassword(
+        dto.currentPassword,
+        user.passwordHash,
+      );
+      if (!isCurrentValid) {
+        throw new BusinessException(
+          ErrorCode.ERR_VALIDATION,
+          'Mật khẩu hiện tại không chính xác.',
+        );
+      }
+
+      if (dto.currentPassword === dto.newPassword) {
+        throw new BusinessException(
+          ErrorCode.ERR_VALIDATION,
+          'Mật khẩu mới không được trùng với mật khẩu hiện tại.',
+        );
+      }
+    }
+
+    const newPasswordHash = await hashPassword(dto.newPassword);
+
+    const updatedUser = await this.prisma.user.update({
+      where: { id: user.id },
+      data: {
+        passwordHash: newPasswordHash,
+        authVersion: { increment: 1 },
+      },
+      include: {
+        tenant: true,
+        employee: true,
+        branchRoles: true,
+      },
+    });
+
+    const userSessionsKey = this.getUserSessionsKey(user.id);
+    const oldSessionIds =
+      (await this.redisService.getJson<string[]>(userSessionsKey)) ?? [];
+    const keysToDelete = [
+      ...oldSessionIds.map((sid) => this.getSessionKey(sid)),
+      userSessionsKey,
+      this.getUserVersionKey(user.id),
+    ];
+    await this.redisService.del(...keysToDelete);
+
+    const freshTokens = await this.issueTokenPair(updatedUser, meta);
+
+    if (this.auditHook) {
+      await this.auditHook({
+        tenantId: updatedUser.tenantId,
+        actorId: updatedUser.id,
+        action: AuditAction.UPDATE,
+        targetTable: 'users',
+        targetId: updatedUser.id,
+        newValues: {
+          selfPasswordChanged: true,
+          authVersion: updatedUser.authVersion,
+        },
+      });
+    }
+
+    return freshTokens;
+  }
+
+  // ───────────────────────── API Nội bộ Quản lý User & BranchRole cho EmployeeService ─────────────────────────
+
+  async assertEmailAvailable(email: string): Promise<void> {
+    const existing = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true },
+    });
+
+    if (existing) {
+      throw new BusinessException(
+        ErrorCode.ERR_CONFLICT,
+        'Địa chỉ email này đã được sử dụng cho một tài khoản khác.',
+      );
+    }
+  }
+
+  async createEmployeeUserInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      tenantId: string;
+      employeeId: string;
+      email: string;
+      phone?: string | null;
+      passwordHash: string | null;
+      roles: BranchRoleAssignment[];
+    },
+  ): Promise<string> {
+    const user = await tx.user.create({
+      data: {
+        tenantId: params.tenantId,
+        employeeId: params.employeeId,
+        email: params.email,
+        phone: params.phone ?? null,
+        passwordHash: params.passwordHash,
+        authVersion: 1,
+      },
+    });
+
+    if (params.roles.length > 0) {
+      await tx.userBranchRole.createMany({
+        data: params.roles.map((r) => ({
+          userId: user.id,
+          branchId: r.branchId,
+          role: r.role,
+        })),
+      });
+    }
+
+    return user.id;
+  }
+
+  async updateEmployeeUserInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      passwordHash?: string;
+      roles?: BranchRoleAssignment[];
+    },
+  ): Promise<void> {
+    if (params.passwordHash !== undefined) {
+      await tx.user.update({
+        where: { id: params.userId },
+        data: { passwordHash: params.passwordHash },
+      });
+    }
+
+    if (params.roles !== undefined) {
+      await tx.userBranchRole.deleteMany({
+        where: { userId: params.userId },
+      });
+      if (params.roles.length > 0) {
+        await tx.userBranchRole.createMany({
+          data: params.roles.map((r) => ({
+            userId: params.userId,
+            branchId: r.branchId,
+            role: r.role,
+          })),
+        });
+      }
+    }
+  }
+
+  async rebindStaffRoleOnBranchTransferInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      existingRoles: BranchRoleAssignment[];
+      fromBranchId: string;
+      toBranchId: string;
+    },
+  ): Promise<void> {
+    const alreadyHasStaffInNewBranch = params.existingRoles.some(
+      (r) => r.role === BranchRole.staff && r.branchId === params.toBranchId,
+    );
+
+    await tx.userBranchRole.deleteMany({
+      where: {
+        userId: params.userId,
+        branchId: params.fromBranchId,
+        role: BranchRole.staff,
+      },
+    });
+
+    const hadStaffInOldBranch = params.existingRoles.some(
+      (r) => r.role === BranchRole.staff && r.branchId === params.fromBranchId,
+    );
+
+    if (hadStaffInOldBranch && !alreadyHasStaffInNewBranch) {
+      await tx.userBranchRole.create({
+        data: {
+          userId: params.userId,
+          branchId: params.toBranchId,
+          role: BranchRole.staff,
+        },
+      });
+    }
+  }
+
+  async softDeleteUserInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    deletedAt: Date,
+  ): Promise<void> {
+    await tx.user.update({
+      where: { id: userId },
+      data: { deletedAt },
+    });
+  }
+
+  /**
    * Luồng L7: Thu hồi toàn bộ phiên đăng nhập của User tức thì (Force Revoke)
    */
   async revokeAllSessions(userId: string, tenantId?: string): Promise<void> {
@@ -388,6 +722,174 @@ export class AuthService {
     this.logger.log(
       `Revoked all sessions (${sessionIds.length}) for userId=${userId}`,
     );
+  }
+
+  /**
+   * API nội bộ cho NotificationGateway: Giải mã Access Token và kiểm tra phiên sống trên Redis
+   */
+  async verifyAccessTokenForSocket(
+    rawToken: string,
+  ): Promise<AuthenticatedUser> {
+    const cleanToken = rawToken.replace(/^Bearer\s+/i, '').trim();
+    if (!cleanToken) {
+      throw new BusinessException(
+        ErrorCode.ERR_UNAUTHORIZED,
+        'Thiếu Access Token kết nối WebSocket.',
+      );
+    }
+
+    let payload: AccessTokenPayload;
+    try {
+      payload = await this.jwtService.verifyAsync<AccessTokenPayload>(
+        cleanToken,
+        {
+          secret: this.getJwtConfig().accessSecret,
+        },
+      );
+    } catch {
+      throw new BusinessException(
+        ErrorCode.ERR_UNAUTHORIZED,
+        'Access Token WebSocket không hợp lệ hoặc đã hết hạn.',
+      );
+    }
+
+    if (
+      payload.type !== 'access' ||
+      !payload.userId ||
+      !payload.tenantId ||
+      !payload.sid ||
+      typeof payload.ver !== 'number'
+    ) {
+      throw new BusinessException(
+        ErrorCode.ERR_UNAUTHORIZED,
+        'Định dạng Access Token WebSocket không hợp lệ.',
+      );
+    }
+
+    await this.validateSessionAndVersion(
+      payload.userId,
+      payload.sid,
+      payload.ver,
+    );
+
+    return {
+      userId: payload.userId,
+      tenantId: payload.tenantId,
+      employeeId: payload.employeeId ?? null,
+      email: payload.email,
+      authVersion: payload.ver,
+      branchRoles: payload.branchRoles ?? [],
+      sessionId: payload.sid,
+    };
+  }
+
+  /**
+   * API nội bộ cho NotificationService: Ánh xạ employeeId -> userId đang hoạt động trong Tenant
+   */
+  async resolveActiveUserMapByEmployeeIds(
+    tenantId: string,
+    employeeIds: string[],
+  ): Promise<Map<string, string>> {
+    const uniqueIds = [...new Set(employeeIds)];
+    if (uniqueIds.length === 0) {
+      return new Map();
+    }
+
+    const users = await this.prisma.user.findMany({
+      where: {
+        tenantId,
+        deletedAt: null,
+        employeeId: { in: uniqueIds },
+      },
+      select: {
+        id: true,
+        employeeId: true,
+      },
+    });
+
+    const map = new Map<string, string>();
+    for (const u of users) {
+      if (u.employeeId) {
+        map.set(u.employeeId, u.id);
+      }
+    }
+    return map;
+  }
+
+  /**
+   * API nội bộ cho NotificationService: Lấy danh sách userId đang hoạt động theo vai trò tại Chi nhánh (hoặc toàn công ty)
+   */
+  async resolveActiveUserIdsByBranchRoles(params: {
+    tenantId: string;
+    branchId?: string | null;
+    roles: BranchRole[];
+  }): Promise<string[]> {
+    if (params.roles.length === 0) {
+      return [];
+    }
+
+    const users = await this.prisma.user.findMany({
+      where: {
+        tenantId: params.tenantId,
+        deletedAt: null,
+        branchRoles: {
+          some: {
+            role: { in: params.roles },
+            ...(params.branchId
+              ? {
+                  OR: [{ branchId: params.branchId }, { branchId: null }],
+                }
+              : {}),
+          },
+        },
+      },
+      select: { id: true },
+    });
+
+    return users.map((u) => u.id);
+  }
+
+  /**
+   * API nội bộ cho AuditService: Tra cứu thông tin hiển thị an toàn của các tài khoản thực hiện hành động
+   */
+  async resolveActorSummariesByIds(
+    tenantId: string,
+    userIds: string[],
+  ): Promise<Map<string, AuditActorSummary>> {
+    const uniqueIds = [...new Set(userIds)];
+    if (uniqueIds.length === 0) {
+      return new Map();
+    }
+
+    const users = await this.prisma.user.findMany({
+      where: {
+        tenantId,
+        id: { in: uniqueIds },
+      },
+      select: {
+        id: true,
+        email: true,
+        employeeId: true,
+        employee: {
+          select: {
+            employeeCode: true,
+            fullName: true,
+          },
+        },
+      },
+    });
+
+    const map = new Map<string, AuditActorSummary>();
+    for (const u of users) {
+      map.set(u.id, {
+        id: u.id,
+        email: u.email,
+        employeeId: u.employeeId,
+        employeeCode: u.employee?.employeeCode ?? null,
+        fullName: u.employee?.fullName ?? null,
+      });
+    }
+    return map;
   }
 
   /**

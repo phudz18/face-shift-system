@@ -68,17 +68,3 @@ coverage/
 Thumbs.db
 ehthumbs.db
 desktop.ini
-
-# 9. Flutter & Mobile (Dự phòng cho phân hệ mobile app)
-.dart_tool/
-*/.dart_tool/
-.flutter-plugins
-.flutter-plugins-dependencies
-.packages
-*.apk
-*.aab
-*.ipa
-local.properties
-android/.gradle/
-ios/Pods/
-ios/.symlinks/

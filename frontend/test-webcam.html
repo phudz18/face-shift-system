@@ -1,0 +1,892 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Face Shift Kiosk — Nhận diện Khuôn mặt Tự động</title>
+    <style>
+      :root {
+        --bg: #0b1120;
+        --panel: #151f32;
+        --panel-2: #1e293b;
+        --border: #2dd4bf33;
+        --line: #334155;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --primary: #3b82f6;
+        --success: #10b981;
+        --danger: #ef4444;
+        --warning: #f59e0b;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        min-height: 100vh;
+        padding: 18px;
+      }
+      .wrap {
+        max-width: 1140px;
+        margin: 0 auto;
+      }
+      .topbar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin-bottom: 16px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .brand h1 {
+        margin: 0;
+        font-size: 20px;
+      }
+      .status-pills {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .pill {
+        font-size: 12px;
+        font-weight: 600;
+        padding: 5px 12px;
+        border-radius: 999px;
+        background: #1e293b;
+        color: var(--muted);
+        border: 1px solid var(--line);
+      }
+      .pill.ok {
+        background: rgba(16, 185, 129, 0.16);
+        color: #34d399;
+        border-color: rgba(16, 185, 129, 0.4);
+      }
+      .pill.warn {
+        background: rgba(245, 158, 11, 0.16);
+        color: #fbbf24;
+        border-color: rgba(245, 158, 11, 0.4);
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: 1.35fr 1fr;
+        gap: 20px;
+      }
+      @media (max-width: 900px) {
+        .layout {
+          grid-template-columns: 1fr;
+        }
+      }
+      .cam-card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 16px;
+        position: relative;
+      }
+      .video-stage {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        background: #020617;
+        border-radius: 12px;
+        overflow: hidden;
+        border: 2px solid var(--line);
+        transition: border-color 0.25s;
+      }
+      .video-stage.matched {
+        border-color: var(--success);
+        box-shadow: 0 0 28px rgba(16, 185, 129, 0.28);
+      }
+      .video-stage.nomatch {
+        border-color: var(--danger);
+      }
+      video,
+      canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        transform: scaleX(-1);
+      }
+      .guide-oval {
+        position: absolute;
+        left: 50%;
+        top: 48%;
+        width: 44%;
+        height: 68%;
+        transform: translate(-50%, -50%);
+        border: 2px dashed rgba(255, 255, 255, 0.35);
+        border-radius: 50%;
+        pointer-events: none;
+      }
+      .live-banner {
+        position: absolute;
+        left: 14px;
+        right: 14px;
+        bottom: 14px;
+        padding: 14px 16px;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.88);
+        backdrop-filter: blur(8px);
+        border: 1px solid var(--line);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+      }
+      .live-banner.ok {
+        background: rgba(6, 78, 59, 0.92);
+        border-color: #10b981;
+      }
+      .live-banner.fail {
+        background: rgba(127, 29, 29, 0.9);
+        border-color: #ef4444;
+      }
+      .banner-title {
+        font-size: 16px;
+        font-weight: 700;
+      }
+      .banner-sub {
+        font-size: 13px;
+        color: #cbd5e1;
+        margin-top: 3px;
+      }
+      .score-chip {
+        font-size: 18px;
+        font-weight: 800;
+        color: #6ee7b7;
+        white-space: nowrap;
+      }
+
+      .side-card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+      }
+      .tabs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        background: #0b1120;
+        padding: 4px;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+        margin-bottom: 16px;
+      }
+      .tab-btn {
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        padding: 10px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .tab-btn.active {
+        background: var(--primary);
+        color: white;
+      }
+      .pane {
+        display: none;
+      }
+      .pane.active {
+        display: block;
+      }
+      .toggle-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 12px 14px;
+        border-radius: 10px;
+        background: var(--panel-2);
+        border: 1px solid var(--line);
+        margin-bottom: 14px;
+      }
+      .switch {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 14px;
+      }
+      .switch input {
+        width: 18px;
+        height: 18px;
+        accent-color: var(--success);
+      }
+      label {
+        display: block;
+        font-size: 13px;
+        color: var(--muted);
+        margin: 10px 0 6px;
+      }
+      select {
+        width: 100%;
+        padding: 11px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+        background: #0b1120;
+        color: var(--text);
+        font-size: 14px;
+      }
+      .btn {
+        width: 100%;
+        border: none;
+        border-radius: 10px;
+        padding: 12px 16px;
+        font-size: 14px;
+        font-weight: 700;
+        color: white;
+        background: var(--primary);
+        cursor: pointer;
+        margin-top: 12px;
+      }
+      .btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .btn.danger-outline {
+        background: transparent;
+        border: 1px solid rgba(239, 68, 68, 0.5);
+        color: #fca5a5;
+        margin-top: 10px;
+        padding: 9px 14px;
+        font-size: 13px;
+      }
+      .progress-box {
+        margin-top: 12px;
+        padding: 12px;
+        border-radius: 10px;
+        background: #0b1120;
+        border: 1px solid var(--line);
+        font-size: 13px;
+      }
+      .bar-bg {
+        height: 8px;
+        background: #1e293b;
+        border-radius: 999px;
+        overflow: hidden;
+        margin-top: 8px;
+      }
+      .bar-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--success);
+        transition: width 0.3s;
+      }
+      .history-title {
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--muted);
+        margin: 14px 0 8px;
+      }
+      .history-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        max-height: 280px;
+        overflow-y: auto;
+      }
+      .history-item {
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: #0b1120;
+        border-left: 4px solid var(--success);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 13px;
+      }
+      .history-item.fail {
+        border-left-color: var(--danger);
+      }
+      .muted {
+        color: var(--muted);
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="topbar">
+        <div class="brand">
+          <h1>Máy Chấm Công Khuôn Mặt Tự Động (Kiosk Mode)</h1>
+        </div>
+        <div class="status-pills">
+          <span id="aiPill" class="pill warn">AI: Đang khởi tạo...</span>
+          <span id="apiPill" class="pill warn">Server: Đang kết nối...</span>
+          <a
+            href="http://localhost:3000/api/docs"
+            target="_blank"
+            rel="noreferrer"
+            class="pill"
+            style="text-decoration: none; color: #60a5fa"
+          >
+            Swagger API ↗
+          </a>
+        </div>
+      </div>
+
+      <div class="layout">
+        <!-- KHUNG CAMERA KIỂU KIOSK THẬT -->
+        <div class="cam-card">
+          <div id="videoStage" class="video-stage">
+            <video id="video" autoplay muted playsinline></video>
+            <canvas id="overlay"></canvas>
+            <div class="guide-oval"></div>
+
+            <div id="liveBanner" class="live-banner">
+              <div>
+                <div id="bannerTitle" class="banner-title">
+                  Đang khởi động Camera &amp; Mô hình AI...
+                </div>
+                <div id="bannerSub" class="banner-sub">
+                  Vui lòng cho phép trình duyệt sử dụng Camera nếu được hỏi
+                </div>
+              </div>
+              <div id="bannerScore" class="score-chip"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- BẢNG ĐIỀU KHIỂN 2 TAB RÕ RÀNG -->
+        <div class="side-card">
+          <div class="tabs">
+            <button id="tabKiosk" class="tab-btn active">
+              1. Kiosk Tự Nhận Diện
+            </button>
+            <button id="tabEnroll" class="tab-btn">
+              2. Đăng Ký Mặt (1 Lần)
+            </button>
+          </div>
+
+          <!-- TAB 1: CHẾ ĐỘ KIOSK TỰ ĐỘNG (KHÔNG CẦN BẤM NÚT) -->
+          <div id="paneKiosk" class="pane active">
+            <div class="toggle-row">
+              <div>
+                <div style="font-weight: 700; font-size: 14px">
+                  Quét tự động (Hands-free)
+                </div>
+                <div class="muted">
+                  Chỉ cần đưa mặt vào khung hình là tự nhận diện
+                </div>
+              </div>
+              <label class="switch" style="margin: 0">
+                <input id="chkAutoScan" type="checkbox" checked />
+                <span>BẬT</span>
+              </label>
+            </div>
+
+            <div class="muted" style="line-height: 1.5">
+              • Giữ mặt trong khung tròn khoảng <b>1 giây</b> để máy tự quét.<br />
+              • Sau khi nhận diện thành công, máy nghỉ <b>4 giây</b> (hoặc đến khi
+              bạn rời khỏi khung hình) để tránh quét lặp liên tục.<br />
+              • Nếu chưa đăng ký mặt lần nào, hãy chuyển sang tab
+              <b>"2. Đăng Ký Mặt (1 Lần)"</b> bên cạnh.
+            </div>
+
+            <div class="history-title">Lịch sử nhận diện trực tiếp</div>
+            <div id="historyList" class="history-list">
+              <div class="muted">Chưa có lượt quét nào trong phiên này.</div>
+            </div>
+          </div>
+
+          <!-- TAB 2: ĐĂNG KÝ MẪU MẶT 1 LẦN DUY NHẤT -->
+          <div id="paneEnroll" class="pane">
+            <label for="empSelect">Chọn hồ sơ nhân viên của bạn:</label>
+            <select id="empSelect" disabled>
+              <option value="">Đang tải danh sách nhân viên...</option>
+            </select>
+
+            <div id="empBioStatus" class="progress-box">
+              Đang kiểm tra trạng thái mẫu mặt...
+            </div>
+
+            <button id="btnAutoEnroll" class="btn" disabled>
+              📸 Quét &amp; Lưu Khuôn Mặt 1 Lần (Tự chụp 3 mẫu)
+            </button>
+
+            <button id="btnErase" class="btn danger-outline" disabled>
+              🗑️ Xóa dữ liệu khuôn mặt của nhân viên này
+            </button>
+
+            <div class="progress-box" id="enrollGuideBox" style="display: none">
+              <div id="enrollStepText" style="font-weight: 600">
+                Đang thu thập mẫu...
+              </div>
+              <div class="bar-bg">
+                <div id="enrollBar" class="bar-fill"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module">
+      import * as faceapi from 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/dist/face-api.esm.js';
+
+      const API_BASE = 'http://localhost:3000/api/v1';
+      const MODEL_URL =
+        'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/model';
+
+      const video = document.getElementById('video');
+      const overlay = document.getElementById('overlay');
+      const videoStage = document.getElementById('videoStage');
+      const aiPill = document.getElementById('aiPill');
+      const apiPill = document.getElementById('apiPill');
+      const liveBanner = document.getElementById('liveBanner');
+      const bannerTitle = document.getElementById('bannerTitle');
+      const bannerSub = document.getElementById('bannerSub');
+      const bannerScore = document.getElementById('bannerScore');
+
+      const tabKiosk = document.getElementById('tabKiosk');
+      const tabEnroll = document.getElementById('tabEnroll');
+      const paneKiosk = document.getElementById('paneKiosk');
+      const paneEnroll = document.getElementById('paneEnroll');
+
+      const chkAutoScan = document.getElementById('chkAutoScan');
+      const historyList = document.getElementById('historyList');
+      const empSelect = document.getElementById('empSelect');
+      const empBioStatus = document.getElementById('empBioStatus');
+      const btnAutoEnroll = document.getElementById('btnAutoEnroll');
+      const btnErase = document.getElementById('btnErase');
+      const enrollGuideBox = document.getElementById('enrollGuideBox');
+      const enrollStepText = document.getElementById('enrollStepText');
+      const enrollBar = document.getElementById('enrollBar');
+
+      let currentMode = 'kiosk'; // 'kiosk' | 'enroll'
+      let accessToken = '';
+      let kioskId = '';
+      let kioskKey = '';
+      let latestDescriptor512 = null;
+      let consecutiveFaceFrames = 0;
+      let emptyFrames = 0;
+      let isVerifying = false;
+      let isEnrolling = false;
+      let cooldownUntil = 0;
+      let mustLeaveFrameFirst = false;
+      let historyEntries = [];
+
+      function switchTab(mode) {
+        currentMode = mode;
+        tabKiosk.classList.toggle('active', mode === 'kiosk');
+        tabEnroll.classList.toggle('active', mode === 'enroll');
+        paneKiosk.classList.toggle('active', mode === 'kiosk');
+        paneEnroll.classList.toggle('active', mode === 'enroll');
+        if (mode === 'enroll') {
+          videoStage.className = 'video-stage';
+          setBanner(
+            'normal',
+            'Chế độ Đăng ký Khuôn mặt',
+            'Nhìn vào khung hình rồi bấm nút "Quét & Lưu Khuôn Mặt 1 Lần" bên phải',
+            '',
+          );
+          refreshSelectedEmployeeStatus();
+        } else {
+          cooldownUntil = 0;
+          mustLeaveFrameFirst = false;
+          setBanner(
+            'normal',
+            'Sẵn sàng nhận diện tự động',
+            'Hãy đưa khuôn mặt vào khung tròn trên màn hình',
+            '',
+          );
+        }
+      }
+
+      tabKiosk.addEventListener('click', () => switchTab('kiosk'));
+      tabEnroll.addEventListener('click', () => switchTab('enroll'));
+
+      function setBanner(type, title, sub, scoreText = '') {
+        liveBanner.className =
+          'live-banner' +
+          (type === 'ok' ? ' ok' : type === 'fail' ? ' fail' : '');
+        bannerTitle.textContent = title;
+        bannerSub.textContent = sub;
+        bannerScore.textContent = scoreText;
+      }
+
+      function addHistory(ok, text, subText) {
+        const time = new Date().toLocaleTimeString('vi-VN');
+        historyEntries.unshift({ ok, text, subText, time });
+        historyEntries = historyEntries.slice(0, 12);
+        historyList.innerHTML = historyEntries
+          .map(
+            (h) => `
+          <div class="history-item ${h.ok ? '' : 'fail'}">
+            <div>
+              <div style="font-weight:700">${h.text}</div>
+              <div class="muted">${h.subText}</div>
+            </div>
+            <div class="muted">${h.time}</div>
+          </div>
+        `,
+          )
+          .join('');
+      }
+
+      function to512Descriptor(desc128) {
+        const out = new Array(512);
+        for (let i = 0; i < 512; i++) {
+          out[i] = Number((desc128[i % 128] * 0.5).toFixed(6));
+        }
+        return out;
+      }
+
+      async function apiCall(method, path, body, extraHeaders = {}) {
+        const headers = { 'Content-Type': 'application/json', ...extraHeaders };
+        if (accessToken && !extraHeaders['x-kiosk-key']) {
+          headers.Authorization = `Bearer ${accessToken}`;
+        }
+        const res = await fetch(`${API_BASE}${path}`, {
+          method,
+          headers,
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        const data = await res.json();
+        return { status: res.status, data };
+      }
+
+      async function refreshSelectedEmployeeStatus() {
+        const empId = empSelect.value;
+        if (!empId || !accessToken) return;
+        const res = await apiCall('GET', `/biometrics/employees/${empId}`);
+        if (res.status === 200) {
+          const d = res.data.data;
+          if (d.totalSamples > 0) {
+            empBioStatus.innerHTML = `✅ Nhân sự này <b>đã đăng ký ${d.totalSamples} góc mặt</b> (<code>${d.enrolledAngles.join(', ')}</code>). Có thể nhận diện tự động ngay!`;
+          } else {
+            empBioStatus.innerHTML = `⚠️ Nhân sự này <b>chưa có mẫu khuôn mặt</b>. Hãy bấm nút đăng ký bên dưới.`;
+          }
+        }
+      }
+
+      empSelect.addEventListener('change', () => {
+        refreshSelectedEmployeeStatus();
+      });
+
+      // 1. Tự động kết nối Backend & Kiosk ngay khi mở trang
+      async function initBackend() {
+        try {
+          const loginRes = await apiCall('POST', '/auth/login', {
+            email: 'owner@faceshift.vn',
+            password: 'Admin@123',
+          });
+          if (loginRes.status !== 200) {
+            throw new Error(loginRes.data.message || 'Lỗi đăng nhập');
+          }
+          accessToken = loginRes.data.data.accessToken;
+
+          const empRes = await apiCall('GET', '/employees');
+          const employees = empRes.data.data || [];
+          empSelect.innerHTML = employees
+            .map(
+              (e) =>
+                `<option value="${e.id}" ${e.employeeCode === 'NV002' ? 'selected' : ''}>${e.employeeCode} — ${e.fullName}</option>`,
+            )
+            .join('');
+          empSelect.disabled = false;
+          btnErase.disabled = false;
+
+          // Tái sử dụng Kiosk lưu trong sessionStorage để không tạo lặp
+          const cached = sessionStorage.getItem('kiosk_creds');
+          if (cached) {
+            const parsed = JSON.parse(cached);
+            const hb = await apiCall('POST', '/kiosks/heartbeat', null, {
+              'x-kiosk-id': parsed.kioskId,
+              'x-kiosk-key': parsed.kioskKey,
+            });
+            if (hb.status === 200) {
+              kioskId = parsed.kioskId;
+              kioskKey = parsed.kioskKey;
+            }
+          }
+
+          if (!kioskId) {
+            const branchId = employees[0]?.branch?.id;
+            const tokenRes = await apiCall('POST', '/kiosks/pairing-tokens', {
+              branchId,
+            });
+            const pairRes = await apiCall('POST', '/kiosks/pair', {
+              tokenCode: tokenRes.data.data.tokenCode,
+              branchId,
+              deviceName: 'Web Kiosk Tự Động',
+            });
+            kioskId = pairRes.data.data.kiosk.id;
+            kioskKey = pairRes.data.data.apiKey;
+            sessionStorage.setItem(
+              'kiosk_creds',
+              JSON.stringify({ kioskId, kioskKey }),
+            );
+          }
+
+          apiPill.className = 'pill ok';
+          apiPill.textContent = 'Server & Kiosk: Đã sẵn sàng';
+
+          // Kiểm tra xem đã có ai đăng ký mẫu mặt chưa — nếu chưa có ai, tự gợi ý sang Tab Đăng ký
+          const statuses = await Promise.all(
+            employees.map((e) =>
+              apiCall('GET', `/biometrics/employees/${e.id}`),
+            ),
+          );
+          const anyEnrolled = statuses.some(
+            (s) => (s.data?.data?.totalSamples ?? 0) > 0,
+          );
+          await refreshSelectedEmployeeStatus();
+
+          if (!anyEnrolled) {
+            switchTab('enroll');
+          }
+        } catch (err) {
+          apiPill.className = 'pill warn';
+          apiPill.textContent = 'Không kết nối được Server (:3000)';
+          setBanner(
+            'fail',
+            'Chưa kết nối được Backend localhost:3000',
+            err.message,
+          );
+        }
+      }
+
+      // 2. Tự động bật Camera & vòng lặp phát hiện + tự nhận diện
+      async function initCameraAndLoop() {
+        try {
+          await Promise.all([
+            faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+            faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+            faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
+          ]);
+
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 640, height: 480, facingMode: 'user' },
+            audio: false,
+          });
+          video.srcObject = stream;
+          await video.play();
+
+          aiPill.className = 'pill ok';
+          aiPill.textContent = 'Camera & AI: Đang chạy';
+          if (currentMode === 'kiosk') {
+            setBanner(
+              'normal',
+              'Đang chờ khuôn mặt...',
+              'Chỉ cần đưa mặt vào khung tròn, hệ thống sẽ tự nhận diện',
+            );
+          }
+
+          const detectorOpts = new faceapi.TinyFaceDetectorOptions({
+            inputSize: 320,
+            scoreThreshold: 0.55,
+          });
+
+          const tick = async () => {
+            if (video.readyState >= 2) {
+              const dims = {
+                width: video.videoWidth,
+                height: video.videoHeight,
+              };
+              faceapi.matchDimensions(overlay, dims);
+
+              const det = await faceapi
+                .detectSingleFace(video, detectorOpts)
+                .withFaceLandmarks()
+                .withFaceDescriptor();
+
+              const ctx = overlay.getContext('2d');
+              ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+              if (det) {
+                const resized = faceapi.resizeResults(det, dims);
+                faceapi.draw.drawDetections(overlay, resized);
+                latestDescriptor512 = to512Descriptor(det.descriptor);
+                consecutiveFaceFrames++;
+                emptyFrames = 0;
+                btnAutoEnroll.disabled = !accessToken || isEnrolling;
+
+                // Tự động nhận diện khi đang ở Tab Kiosk & giữ mặt ổn định >= 4 nhịp
+                if (
+                  currentMode === 'kiosk' &&
+                  chkAutoScan.checked &&
+                  kioskId &&
+                  !isVerifying &&
+                  consecutiveFaceFrames >= 4 &&
+                  Date.now() >= cooldownUntil &&
+                  !mustLeaveFrameFirst
+                ) {
+                  void triggerAutoVerify([...latestDescriptor512]);
+                }
+              } else {
+                latestDescriptor512 = null;
+                consecutiveFaceFrames = 0;
+                emptyFrames++;
+                btnAutoEnroll.disabled = true;
+
+                // Khi người trước đã rời khỏi khung hình (~0.8s) -> mở khóa ngay cho người tiếp theo!
+                if (emptyFrames >= 5) {
+                  mustLeaveFrameFirst = false;
+                  if (currentMode === 'kiosk' && Date.now() >= cooldownUntil) {
+                    videoStage.className = 'video-stage';
+                    setBanner(
+                      'normal',
+                      'Đang chờ khuôn mặt...',
+                      'Chỉ cần đưa mặt vào khung tròn, hệ thống sẽ tự nhận diện',
+                      '',
+                    );
+                  }
+                }
+              }
+            }
+            setTimeout(tick, 160);
+          };
+          tick();
+        } catch (err) {
+          aiPill.className = 'pill warn';
+          aiPill.textContent = 'Chưa cấp quyền Camera';
+          setBanner(
+            'fail',
+            'Không mở được Webcam',
+            'Hãy mở http://localhost:5500 trên trình duyệt Chrome/Edge và bấm Allow Camera',
+          );
+        }
+      }
+
+      async function triggerAutoVerify(descriptor512) {
+        isVerifying = true;
+        setBanner('normal', 'Đang đối sánh khuôn mặt...', 'Truy vấn pgvector trên Supabase...');
+        try {
+          const res = await apiCall(
+            'POST',
+            '/biometrics/verify-face',
+            {
+              kioskId,
+              idempotencyKey: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              descriptor: descriptor512,
+              modelVersion: 'faceapi_resnet34_512',
+              livenessPassed: true,
+            },
+            { 'x-kiosk-key': kioskKey },
+          );
+
+          if (res.status === 200) {
+            const d = res.data.data;
+            const pct = (d.confidenceScore * 100).toFixed(1) + '%';
+            videoStage.className = 'video-stage matched';
+            setBanner(
+              'ok',
+              `✅ Xin chào, ${d.fullName} (${d.employeeCode})!`,
+              'Nhận diện tự động thành công — Hãy rời khung hình hoặc chờ 4 giây cho lượt tiếp theo',
+              pct,
+            );
+            addHistory(true, `${d.fullName} (${d.employeeCode})`, `Độ khớp: ${pct}`);
+            cooldownUntil = Date.now() + 4000;
+            mustLeaveFrameFirst = true;
+          } else {
+            videoStage.className = 'video-stage nomatch';
+            setBanner(
+              'fail',
+              'Chưa nhận ra nhân sự trong hệ thống',
+              'Giữ thẳng mặt thêm chút nữa, hoặc sang tab "2. Đăng Ký Mặt" nếu chưa đăng ký',
+              '',
+            );
+            addHistory(false, 'Không khớp mẫu mặt', res.data.errorCode || '404');
+            cooldownUntil = Date.now() + 2500;
+          }
+        } catch (err) {
+          cooldownUntil = Date.now() + 3000;
+        } finally {
+          isVerifying = false;
+        }
+      }
+
+      // 3. Đăng ký 1 lần tự động chụp liên tiếp 3 mẫu (front, left_45, right_45) trong ~3 giây
+      btnAutoEnroll.addEventListener('click', async () => {
+        const employeeId = empSelect.value;
+        if (!employeeId || !latestDescriptor512 || isEnrolling) return;
+
+        isEnrolling = true;
+        btnAutoEnroll.disabled = true;
+        enrollGuideBox.style.display = 'block';
+
+        try {
+          await apiCall('POST', '/biometrics/consents', { employeeId });
+
+          const steps = [
+            { angle: 'front', hint: 'Mẫu 1/3: Nhìn thẳng tự nhiên vào Camera...' },
+            { angle: 'left_45', hint: 'Mẫu 2/3: Hơi nghiêng nhẹ đầu sang trái một chút...' },
+            { angle: 'right_45', hint: 'Mẫu 3/3: Hơi nghiêng nhẹ đầu sang phải một chút...' },
+          ];
+
+          for (let i = 0; i < steps.length; i++) {
+            enrollStepText.textContent = steps[i].hint;
+            setBanner('normal', steps[i].hint, 'Giữ khuôn mặt trong khung hình...');
+            enrollBar.style.width = `${Math.round(((i + 0.4) / steps.length) * 100)}%`;
+
+            await new Promise((r) => setTimeout(r, 950));
+
+            // Chờ tới khi có khung mặt hợp lệ
+            let tries = 0;
+            while (!latestDescriptor512 && tries < 20) {
+              await new Promise((r) => setTimeout(r, 150));
+              tries++;
+            }
+            if (!latestDescriptor512) {
+              throw new Error('Không thấy khuôn mặt trong khung hình khi chụp mẫu.');
+            }
+
+            const res = await apiCall('POST', '/biometrics/enroll', {
+              employeeId,
+              angleLabel: steps[i].angle,
+              modelVersion: 'faceapi_resnet34_512',
+              descriptor: [...latestDescriptor512],
+            });
+            if (res.status !== 201) {
+              throw new Error(res.data.message || 'Lỗi lưu mẫu mặt');
+            }
+            enrollBar.style.width = `${Math.round(((i + 1) / steps.length) * 100)}%`;
+          }
+
+          enrollStepText.textContent =
+            '🎉 Hoàn tất! Đang chuyển sang Kiosk Tự Nhận Diện...';
+          await refreshSelectedEmployeeStatus();
+          await new Promise((r) => setTimeout(r, 900));
+          enrollGuideBox.style.display = 'none';
+
+          // Tự động chuyển sang Tab Kiosk để tự nhận diện ngay lập tức!
+          switchTab('kiosk');
+        } catch (err) {
+          enrollStepText.textContent = `❌ Lỗi: ${err.message}`;
+        } finally {
+          isEnrolling = false;
+          btnAutoEnroll.disabled = !latestDescriptor512;
+        }
+      });
+
+      btnErase.addEventListener('click', async () => {
+        const employeeId = empSelect.value;
+        if (!employeeId) return;
+        await apiCall('DELETE', `/biometrics/employees/${employeeId}`, {
+          reason: 'Xóa mẫu từ giao diện Kiosk Test',
+        });
+        await refreshSelectedEmployeeStatus();
+      });
+
+      // Khởi chạy tự động song song cả Backend + Camera
+      void Promise.all([initBackend(), initCameraAndLoop()]);
+    </script>
+  </body>
+</html>

@@ -20,8 +20,15 @@ import { PrismaModule } from './core/database/prisma.module.js';
 import { QueueModule } from './core/queue/queue.module.js';
 import { RedisModule } from './core/redis/redis.module.js';
 import { StorageModule } from './core/storage/storage.module.js';
+import { AttendanceModule } from './modules/attendance/attendance.module.js';
+import { AuditModule } from './modules/audit/audit.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
+import { BiometricModule } from './modules/biometric/biometric.module.js';
 import { EmployeeModule } from './modules/employee/employee.module.js';
+import { LeaveModule } from './modules/leave/leave.module.js';
+import { NotificationModule } from './modules/notification/notification.module.js';
+import { PayrollModule } from './modules/payroll/payroll.module.js';
+import { ShiftModule } from './modules/shift/shift.module.js';
 import { TenantModule } from './modules/tenant/tenant.module.js';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
@@ -45,17 +52,25 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     // Distributed tracing, auto-correlated logs, request/job metrics, error
     // telemetry, alarms, and more — out of the box. Sign up at https://observe.nestjs.com
     ObserveModule.forRoot({
-      appKey: 'YOUR_APP_KEY',
-      appSecret: 'YOUR_APP_SECRET',
-      serviceId: 'backend',
+      appKey: process.env.OBSERVE_APP_KEY ?? '',
+      appSecret: process.env.OBSERVE_APP_SECRET ?? '',
+      serviceId: 'face-shift-backend',
+      shutdownFlushTimeout: process.env.OBSERVE_APP_KEY ? 2000 : 0,
     }),
     PrismaModule,
     RedisModule,
     QueueModule,
     StorageModule,
     AuthModule,
+    AuditModule,
     TenantModule,
     EmployeeModule,
+    BiometricModule,
+    ShiftModule,
+    AttendanceModule,
+    LeaveModule,
+    PayrollModule,
+    NotificationModule,
   ],
   controllers: [AppController],
   providers: [

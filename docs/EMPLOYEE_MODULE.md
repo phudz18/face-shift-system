@@ -1,6 +1,6 @@
 # ĐẶC TẢ PHÂN HỆ 3: HỒ SƠ NHÂN SỰ (EMPLOYEE MODULE SPECIFICATION)
 # DỰ ÁN: SAAS CHẤM CÔNG NHẬN DIỆN KHUÔN MẶT & XOAY CA LINH HOẠT
-# PHẠM VI: `backend/src/modules/employee/` ⟷ WEB ADMIN (REACTJS) ⟷ MOBILE (FLUTTER)
+# PHẠM VI: `backend/src/modules/employee/` ⟷ WEB ADMIN & WEB PORTAL (REACTJS)
 
 > [!IMPORTANT]
 > Tài liệu này đặc tả quy tắc nghiệp vụ, phân quyền, ràng buộc dữ liệu và các luồng xử lý của **Phân hệ 3 (`employee/`)**. Nội dung dựa trên `API_CONTRACT.md`, `BUSINESS_RULES.md`, `TECH_RULES.md`, `AUTH_MODULE.md`, `TENANT_MODULE.md` và đối chiếu trực tiếp với `backend/prisma/schema.prisma` + 2 migration hiện có (model `Employee`, `EmployeeCompensationHistory`, `User`, `UserBranchRole`).

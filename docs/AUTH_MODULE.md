@@ -1,6 +1,6 @@
 # ĐẶC TẢ PHÂN HỆ 1: XÁC THỰC & ĐIỀU HÀNH PHIÊN (AUTH MODULE SPECIFICATION)
 # DỰ ÁN: SAAS CHẤM CÔNG NHẬN DIỆN KHUÔN MẶT & XOAY CA LINH HOẠT
-# PHẠM VI: `backend/src/modules/auth/` ⟷ WEB ADMIN (REACTJS) ⟷ MOBILE (FLUTTER)
+# PHẠM VI: `backend/src/modules/auth/` ⟷ WEB ADMIN & WEB PORTAL (REACTJS)
 
 > [!IMPORTANT]
 > Tài liệu này là đặc tả nghiệp vụ và kỹ thuật bắt buộc cho Phân hệ Xác thực. Nội dung được xây dựng dựa trên `API_CONTRACT.md` (Mục 1–4, 6), `TECH_RULES.md` (Mục 3, 5) và `BUSINESS_RULES.md`, đồng thời đối chiếu trực tiếp với `backend/prisma/schema.prisma` (model `User`, `UserBranchRole`, `Employee`, `Tenant`).
@@ -19,6 +19,8 @@
 | **L6** | Đăng xuất phiên hiện tại | `POST /api/v1/auth/logout` | `API_CONTRACT.md` Mục 6 |
 | **L7** | Thu hồi quyền truy cập tức thì (Force Revoke) | *(thủ tục nội bộ `AuthService.revokeAllSessions`)* | `schema.prisma` — `User.authVersion` |
 | **L8** | Chống dò mật khẩu (Login Brute-force Protection) | *(nằm trong L1)* | `API_CONTRACT.md` Mục 3 (`ERR_TOO_MANY_REQUESTS`), `TECH_RULES.md` |
+| **L9** | Lấy hồ sơ tài khoản đang đăng nhập | `GET /api/v1/auth/me` | `API_CONTRACT.md` Mục 6 |
+| **L10** | Tự thay đổi mật khẩu cá nhân | `PATCH /api/v1/auth/change-password` | `API_CONTRACT.md` Mục 6 |
 
 ---
 
@@ -269,7 +271,7 @@ sequenceDiagram
    - Các điều kiện giống bước 4 của L1 (`Tenant` đang `active`, `Employee` hợp lệ, còn `branchRoles`).
    - Nếu không đạt ➔ xóa phiên, trả lỗi tương ứng.
 5. **Xoay vòng:** sinh `jti` mới, ký cặp Access Token + Refresh Token mới, cập nhật `refreshTokenHash` và `lastUsedAt` trong `auth:session:{sid}`, gia hạn TTL phiên thêm 7 ngày.
-6. **Trả về** cặp Token mới **kèm thông tin `user` mới nhất** (giống cấu trúc Response của L1) để Web/Mobile đồng bộ lại hồ sơ và quyền hạn khi tải lại ứng dụng mà không cần thêm endpoint phụ.
+6. **Trả về** cặp Token mới **kèm thông tin `user` mới nhất** (giống cấu trúc Response của L1) để ứng dụng Web đồng bộ lại hồ sơ và quyền hạn khi tải lại trang mà không cần thêm endpoint phụ.
 
 ---
 
@@ -321,6 +323,26 @@ sequenceDiagram
 
 ---
 
+### LUỒNG L9 — LẤY HỒ SƠ TÀI KHOẢN ĐANG ĐĂNG NHẬP (`GET /api/v1/auth/me`)
+
+- **Quyền truy cập:** Mọi tài khoản đã đăng nhập hợp lệ.
+- **Xử lý:** Đọc lại `User` kèm `Tenant`, `Employee` (nếu có và `deletedAt === null`) và `UserBranchRole` trực tiếp từ Database, kiểm tra `assertUserCanAuthenticate(user)`, trả về hồ sơ `AuthMeProfile` (gồm cả `phone`, `hasPassword`, `googleLinked`, thông tin nhân sự rút gọn `employee` và `branchRoles`) để Web Admin / Web Portal khôi phục phiên khi F5 trang mà không cần ép xoay Refresh Token.
+
+---
+
+### LUỒNG L10 — TỰ THAY ĐỔI MẬT KHẨU CÁ NHÂN (`PATCH /api/v1/auth/change-password`)
+
+- **Quyền truy cập:** Mọi tài khoản đã đăng nhập hợp lệ (hỗ trợ cả `owner` có `employeeId = null` lẫn nhân sự thông thường).
+- **Request Body (`ChangePasswordDto` — `dto/change-password.dto.ts`):**
+  - `currentPassword` (tùy chọn nếu tài khoản Google chưa từng đặt mật khẩu; bắt buộc nếu đã có `passwordHash`).
+  - `newPassword` (`8..128` ký tự, không được trùng mật khẩu hiện tại).
+- **Xử lý bảo mật:**
+  1. Nếu mật khẩu hiện tại sai ➔ trả `400 ERR_VALIDATION` (tránh trả `401` làm Frontend hiểu nhầm hết hạn Access Token).
+  2. Băm `newPassword`, cập nhật `passwordHash` đồng thời tăng `authVersion = authVersion + 1`.
+  3. Thu hồi toàn bộ phiên cũ trên các thiết bị khác trong Redis, khởi tạo cặp `AuthTokenResponse` mới cho phiên hiện tại và ghi vết kiểm toán vào `audit_logs` (`targetTable: 'users'`, `selfPasswordChanged: true`).
+
+---
+
 ## 4. CẤU TRÚC MÃ NGUỒN PHÂN HỆ (`backend/src/modules/auth/`)
 
 | File | Trách nhiệm |
@@ -328,10 +350,11 @@ sequenceDiagram
 | `dto/login.dto.ts` | `LoginDto { email, password }` |
 | `dto/google-login.dto.ts` | `GoogleLoginDto { idToken }` |
 | `dto/refresh-token.dto.ts` | `RefreshTokenDto { refreshToken }` |
+| `dto/change-password.dto.ts` | `ChangePasswordDto { currentPassword?, newPassword }` |
 | `strategies/jwt.strategy.ts` | Giải mã Access Token, kiểm tra `type`, `ver`, `sid` ➔ trả `AuthenticatedUser` (L3) |
 | `strategies/google.strategy.ts` | Xác minh Google ID Token, trả về `{ sub, email, emailVerified }` (L2) |
-| `auth.service.ts` | Toàn bộ nghiệp vụ L1–L8 và `revokeAllSessions` |
-| `auth.controller.ts` | 4 endpoints: `POST /auth/login`, `POST /auth/google`, `POST /auth/refresh-token`, `POST /auth/logout` |
+| `auth.service.ts` | Toàn bộ nghiệp vụ L1–L10, quản lý `User` / `UserBranchRole` nội bộ và `revokeAllSessions` |
+| `auth.controller.ts` | 6 endpoints: `POST /auth/login`, `POST /auth/google`, `POST /auth/refresh-token`, `POST /auth/logout`, `GET /auth/me`, `PATCH /auth/change-password` |
 | `auth.module.ts` | Đăng ký `JwtModule`, `PassportModule`, `JwtStrategy`, `GoogleStrategy`; export `AuthService` |
 
 ---
@@ -342,6 +365,6 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **1** | Lưu trữ phiên & Refresh Token | Lưu mã băm SHA-256 trên **Redis** + kiểm soát thu hồi bằng cột `users.auth_version` có sẵn trong `schema.prisma` (không tạo bảng `auth_sessions`). |
 | **2** | Payload Access Token | Dùng trường `userId`, `tenantId`, `branchRoles` khớp `API_CONTRACT.md` Mục 4, kèm `sid`, `ver`, `type: 'access'`. |
-| **3** | Danh mục Endpoints | Giữ đúng 4 endpoints trong `API_CONTRACT.md`: `login`, `google`, `refresh-token`, `logout` (không đẻ thêm `me` hay `logout-all`; `refresh-token` trả kèm thông tin `user`). |
+| **3** | Danh mục Endpoints | Bao gồm 6 endpoints trong `API_CONTRACT.md`: `login`, `google`, `refresh-token`, `logout`, `me`, `change-password`. |
 | **4** | Chống Brute-force đăng nhập | Khóa 15 phút (`LOGIN_LOCK_SECONDS = 900`) sau 5 lần sai liên tiếp (`LOGIN_MAX_ATTEMPTS = 5`), trả mã `ERR_TOO_MANY_REQUESTS` (`429`). |
 | **5** | Xác thực Kiosk | Tách riêng tại Phân hệ Sinh trắc học & Kiosk (`kiosk_pairing_tokens`, `kiosks.api_key_hash`). |

@@ -34,7 +34,7 @@
   - Bảng tổng hợp công ngày (`daily_attendance_summaries`) ghi nhận ngày công là ngày bắt đầu ca, không bị chẻ đôi thành 2 ngày riêng biệt.
 
 ### 2.3. Quy trình Đăng ký Lịch Rảnh (Employee Availabilities)
-1. **Chu kỳ tuần:** Đầu tuần/tháng, nhân viên mở App Flutter chọn các khung giờ có thể đi làm trong tuần kế tiếp.
+1. **Chu kỳ tuần:** Đầu tuần/tháng, nhân viên mở Cổng thông tin Web Nhân viên chọn các khung giờ có thể đi làm trong tuần kế tiếp.
 2. **Khóa lịch (Cut-off Gate):**
    - Vượt quá mốc `availability_cutoff_day` và `availability_cutoff_time` của Tenant ➔ Hệ thống tự động khóa không cho nhân viên tạo mới hoặc sửa lịch rảnh.
    - API trả về lỗi: `ERR_CUTOFF_TIME_PASSED`.
@@ -50,7 +50,7 @@
 
 ### 2.5. Quy trình Đổi ca (Shift Swap Workflow)
 1. Nhân viên A gửi yêu cầu đổi ca (`shift_id_A`) cho Nhân viên B (`shift_id_B` hoặc nhận thay ca rỗng).
-2. Nhân viên B nhấn "Đồng ý" trên App Flutter (chuyển sang `peer_approved`).
+2. Nhân viên B nhấn "Đồng ý" trên Cổng thông tin Web Nhân viên (chuyển sang `peer_approved`).
 3. Quản lý ca (Manager/Owner) nhấn "Duyệt" trên Web Admin (chuyển sang `approved`).
 4. Hệ thống thực thi giao dịch hoán đổi nguyên tử trong `prisma.$transaction()`.
 
@@ -62,7 +62,7 @@
    - Phải có bản ghi đồng thuận (`biometric_consents`) trước khi thu thập mẫu mặt.
    - Khi nhân viên nghỉ việc hoặc yêu cầu xóa dữ liệu, hệ thống xóa vật lý các vector mẫu mặt và ghi log vào `biometric_deletion_logs`.
 2. **Quy trình Nhận diện Edge AI kết hợp pgvector:**
-   - **Edge AI trên Flutter:** Camera bắt mặt ➔ ML Kit kiểm tra cử động thực (chớp mắt, xoay đầu để chống ảnh in/video giả) ➔ MobileFaceNet trích xuất vector 512 chiều (`Float32List`).
+   - **Edge AI trên Trình duyệt Web Kiosk (ReactJS):** Camera bắt mặt ➔ AI kiểm tra cử động thực (chớp mắt, xoay đầu để chống ảnh in/video giả) ➔ Mô hình trích xuất đặc trưng xuất vector 512 chiều (`Float32Array`).
    - **Gửi Vector:** Thiết bị gửi mảng vector kèm `kiosk_id` và `idempotency_key` lên Backend.
    - **So khớp pgvector trên PostgreSQL:**
      ```sql

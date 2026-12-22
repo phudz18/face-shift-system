@@ -16,7 +16,10 @@ import { Roles } from '../../common/decorators/roles.decorator.js';
 import type { PaginatedResult } from '../../common/dto/api-response.dto.js';
 import { PaginationDto } from '../../common/dto/pagination.dto.js';
 import { CreateBranchDto, UpdateBranchDto } from './dto/create-branch.dto.js';
-import { CreateDepartmentDto } from './dto/create-department.dto.js';
+import {
+  CreateDepartmentDto,
+  UpdateDepartmentDto,
+} from './dto/create-department.dto.js';
 import {
   TenantService,
   type BranchWithDepartments,
@@ -95,5 +98,39 @@ export class BranchController {
     @Body() dto: CreateDepartmentDto,
   ): Promise<Department> {
     return this.tenantService.createDepartment(tenantId, branchId, dto);
+  }
+
+  @Patch(':branchId/departments/:departmentId')
+  @Roles(BranchRole.owner, BranchRole.manager)
+  @ApiOperation({ summary: 'Cập nhật tên hoặc mã phòng ban trong chi nhánh' })
+  updateDepartment(
+    @CurrentTenant() tenantId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @Param('departmentId', ParseUUIDPipe) departmentId: string,
+    @Body() dto: UpdateDepartmentDto,
+  ): Promise<Department> {
+    return this.tenantService.updateDepartment(
+      tenantId,
+      branchId,
+      departmentId,
+      dto,
+    );
+  }
+
+  @Delete(':branchId/departments/:departmentId')
+  @Roles(BranchRole.owner, BranchRole.manager)
+  @ApiOperation({
+    summary: 'Xóa phòng ban trống (chưa có nhân sự trực thuộc) khỏi chi nhánh',
+  })
+  deleteDepartment(
+    @CurrentTenant() tenantId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @Param('departmentId', ParseUUIDPipe) departmentId: string,
+  ): Promise<null> {
+    return this.tenantService.deleteDepartment(
+      tenantId,
+      branchId,
+      departmentId,
+    );
   }
 }

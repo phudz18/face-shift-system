@@ -5,6 +5,7 @@ export interface TenantContextStore {
   userId?: string;
   branchId?: string;
   correlationId?: string;
+  ipAddress?: string;
 }
 
 class TenantContextManager {
@@ -39,6 +40,10 @@ class TenantContextManager {
 
   getCorrelationId(): string | undefined {
     return this.storage.getStore()?.correlationId;
+  }
+
+  getIpAddress(): string | undefined {
+    return this.storage.getStore()?.ipAddress;
   }
 }
 
